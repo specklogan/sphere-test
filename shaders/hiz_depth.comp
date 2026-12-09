@@ -1,0 +1,28 @@
+#version 450
+
+// Depth pyramid, level 0 (Renderer::recordHiZ): every texel holds the farthest depth (reversed-Z: the smallest
+// value) of the pixels under it. The source is single-sampled: under MSAA, the early half of the main pass
+// resolves its depth with MIN (the farthest sample) where the GPU can. The pyramid has power-of-two sizes no
+// bigger than the screen, so a texel covers 1-2 pixels per axis, not aligned: the source rectangle is rounded
+// outwards and every pixel in it is read, which keeps the test conservative.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dstLevel;
+
+layout(push_constant) uniform Push {
+    uvec2 srcSize;
+} pc;
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dstLevel);
+    if (any(greaterThanEqual(dst, size))) return;
+    vec2 scale = vec2(pc.srcSize) / vec2(size);
+    ivec2 lo = ivec2(floor(vec2(dst) * scale));
+    ivec2 hi = min(ivec2(ceil(vec2(dst + 1) * scale)), ivec2(pc.srcSize)) - 1;
+    float farthest = 1.0;
+    for (int y = lo.y; y <= hi.y; ++y)
+        for (int x = lo.x; x <= hi.x; ++x) farthest = min(farthest, texelFetch(depthTex, ivec2(x, y), 0).r);
+    imageStore(dstLevel, dst, vec4(farthest));
+}

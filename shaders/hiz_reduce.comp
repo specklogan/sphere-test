@@ -1,0 +1,23 @@
+#version 450
+
+// Depth pyramid, levels 1+: each texel keeps the farthest (smallest, reversed-Z) of the 2x2 texels under it.
+// Sizes are powers of two, so the 2x2 block is exact (or 2x1 / 1x2 once one side is down to 1).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1) uniform sampler2D pyramid;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dstLevel;
+
+layout(push_constant) uniform Push {
+    uint srcLevel;
+} pc;
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(dst, imageSize(dstLevel)))) return;
+    int level = int(pc.srcLevel);
+    ivec2 last = textureSize(pyramid, level) - 1;
+    ivec2 s = dst * 2;
+    float farthest = min(min(texelFetch(pyramid, min(s, last), level).r, texelFetch(pyramid, min(s + ivec2(1, 0), last), level).r),
+                         min(texelFetch(pyramid, min(s + ivec2(0, 1), last), level).r, texelFetch(pyramid, min(s + 1, last), level).r));
+    imageStore(dstLevel, dst, vec4(farthest));
+}

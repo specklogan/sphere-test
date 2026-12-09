@@ -1,0 +1,224 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "atmosphere.glsl"
+#include "clouds.glsl"
+
+// Volumetric clouds, temporally amortised: each frame marches one pixel of every 2x2 block of the half-res grid
+// (a different one each frame, in Bayer order), so a quarter of the half-res pixels. clouds_reconstruct.comp
+// fills in the rest from last frame's result, reprojected, and cloud_composite.frag upsamples it over the scene.
+//
+// Marches the view ray through the cloud shell, up to the scene depth, plus the rain and snow curtains below
+// precipitating clouds, and writes premultiplied light (aerial perspective applied) + transmittance, and the
+// mean distance of what it saw (for the reprojection) with the scene's view depth.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 2, binding = 8, rgba16f) uniform writeonly image2D outColor;
+layout(set = 2, binding = 9, rg32f) uniform writeonly image2D outDist;
+
+const int MAX_STEPS = 64;
+const int LIGHT_STEPS = 4;
+const float LIGHT_DIST[LIGHT_STEPS] = float[](30.0, 90.0, 200.0, 420.0);
+const float COVERAGE_TEXEL = 67.0;  // blocks per coverage texel at the cloud layer
+const float MULTI_SCATTER_GAIN = 2.2;
+const int CURTAIN_STEPS = 6;
+const float CURTAIN_START = 250.0;      // nearer rain is the haze and the particles' job
+const float CURTAIN_RANGE = 20000.0;
+const float CURTAIN_EXTINCTION = 0.00022;  // per block at precipitation rate 1
+
+// The distance range of the ray inside the cloud shell (first entry to last exit).
+bool shellSegment(float h, float mu, out float t0, out float t1) {
+    vec2 base = raySphere(h, mu, cloudBase());
+    vec2 top = raySphere(h, mu, cloudTop());
+    vec2 ground = raySphere(h, mu, 0.0);
+    if (h < cloudBase()) {  // below: from the base up to the top
+        if (ground.x > 0.0) return false;
+        t0 = base.y;
+        t1 = top.y;
+    } else if (h < cloudTop()) {  // inside: until leaving through the base or the top
+        t0 = 0.0;
+        t1 = base.x > 0.0 ? base.x : top.y;
+    } else {  // above: from the top down to the base, or through and out again
+        if (top.y < 0.0 || top.x < 0.0) return false;
+        t0 = top.x;
+        t1 = base.x > 0.0 ? base.x : top.y;
+    }
+    return t1 > t0;
+}
+
+ivec2 bayerOffset(int k) {
+    const ivec2 o[4] = ivec2[](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+    return o[k & 3];
+}
+
+void main() {
+    ivec2 qpx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 qsize = imageSize(outColor);
+    if (any(greaterThanEqual(qpx, qsize))) return;
+    ivec2 halfSize = (ivec2(frame.viewport.xy) + 1) / 2;
+    ivec2 px = min(qpx * 2 + bayerOffset(int(frame.misc.y)), halfSize - 1);  // the half-res pixel marched
+
+    // The farthest depth of the 2x2 full-res pixels: clouds show at silhouettes, the composite sorts them out.
+    ivec2 full = px * 2;
+    ivec2 maxFull = ivec2(frame.viewport.xy) - 1;
+    float d = min(min(texelFetch(sceneDepth, min(full, maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 0), maxFull), 0).r),
+                  min(texelFetch(sceneDepth, min(full + ivec2(0, 1), maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 1), maxFull), 0).r));
+    float viewZ = viewDepthFromDepth(d);
+
+    vec2 screenUv = (vec2(full) + 1.0) * frame.viewport.zw;
+    vec3 ray = viewRayFromNdc(screenUv * 2.0 - 1.0);
+    float rayScale = length(ray);
+    vec3 dir = ray / rayScale;
+    float sceneDist = viewZ * rayScale;
+
+    vec3 cam = frame.cameraPos.xyz;
+    float h = frame.atmoRadii.z;
+    vec3 up = normalize(cam);
+    float mu = dot(dir, up);
+    float R = groundRadius();
+    float jitter = ign(vec2(px) + float(int(frame.misc.y) & 63) * vec2(5.588, 3.317));
+
+    // Lit by the key light: the sun, or the moon once the sun has set (one light march either way).
+    bool moonKey = keyLightIsMoon();
+    vec3 L = moonKey ? frame.moonDir.xyz : frame.sunDir.xyz;
+    vec3 keyIllum = moonKey ? frame.moonIllum.rgb : frame.sunIllum.rgb;
+    float cosTheta = dot(dir, L);
+
+    // --- Rain and snow curtains: below the cloud base, where the weather says it precipitates ---------------
+    vec3 curtainLum = vec3(0.0);
+    float curtainTrans = 1.0;
+    float curtainDist = 0.0;
+    if (h < cloudBase()) {
+        vec2 base = raySphere(h, mu, cloudBase());
+        float tEnd = min(min(sceneDist, base.y), CURTAIN_START + CURTAIN_RANGE);
+        if (tEnd > CURTAIN_START) {
+            float dt = (tEnd - CURTAIN_START) / float(CURTAIN_STEPS);
+            float weight = 0.0;
+            for (int i = 0; i < CURTAIN_STEPS; ++i) {
+                float t = CURTAIN_START + (float(i) + jitter) * dt;
+                vec3 p = cam + dir * t;
+                vec4 w = weatherAtPoint(p);
+                if (w.b <= 0.01) continue;
+                float r = length(p);
+                float ph = r - R;
+                // Snow is denser to the eye and whiter; rain under a storm is dark grey.
+                float ext = CURTAIN_EXTINCTION * w.b * mix(1.0, 1.8, w.a);
+                vec3 ambient = skyIrradiance(max(ph, 0.0), dot(p, frame.sunDir.xyz) / r) +
+                               moonSkyIrradiance(max(ph, 0.0), dot(p, frame.moonDir.xyz) / r);
+                vec3 light = ambient * mix(0.45, 0.9, w.a) * (1.0 - 0.5 * w.r) +
+                             keyIllum * sunTransmittance(max(ph, 0.0), dot(p, L) / r) * cloudShadow(p, L) *
+                                 hgPhase(0.5, cosTheta) * 0.6;
+                float stepT = exp(-ext * dt);
+                curtainLum += curtainTrans * light * (1.0 - stepT);
+                curtainDist += t * curtainTrans * (1.0 - stepT);
+                weight += curtainTrans * (1.0 - stepT);
+                curtainTrans *= stepT;
+            }
+            if (weight > 0.0) {
+                vec3 inscatter, transmit;
+                aerialPerspective(screenUv, curtainDist / weight, inscatter, transmit);
+                curtainLum = curtainLum * transmit + inscatter * (1.0 - curtainTrans);
+                curtainDist /= weight;
+            }
+        }
+    }
+
+    float t0, t1;
+    bool shell = shellSegment(h, mu, t0, t1) && t0 < sceneDist;
+    if (!shell) {
+        imageStore(outColor, qpx, vec4(curtainLum, curtainTrans));
+        imageStore(outDist, qpx, vec2(curtainTrans < 1.0 ? curtainDist : min(sceneDist, 1e6), viewZ).xyxy);
+        return;
+    }
+    t1 = min(t1, min(sceneDist, t0 + 60000.0));
+
+    float sigma = frame.cloudShell.w;
+    // Per ray: the phase function of each multiple-scattering octave (Wrenninge et al.: weaker extinction, flatter
+    // phase), and the sky's ambient light at the two ends of the segment (it changes slowly along it).
+    float octavePhase[4];
+    for (int o = 0; o < 4; ++o) {
+        float g = 1.0 / float(1 << o);
+        octavePhase[o] = mix(hgPhase(0.7 * g, cosTheta), hgPhase(-0.2 * g, cosTheta), 0.35);
+    }
+    vec3 ambientEnds[2];
+    for (int e = 0; e < 2; ++e) {
+        vec3 p = cam + dir * (e == 0 ? t0 : t1);
+        float r = length(p);
+        float ph = clamp(r - R, cloudBase(), cloudTop());
+        ambientEnds[e] = skyIrradiance(ph, dot(p, frame.sunDir.xyz) / r) + moonSkyIrradiance(ph, dot(p, frame.moonDir.xyz) / r);
+    }
+    vec3 lum = vec3(0.0);
+    float trans = 1.0;
+    float weightedDist = 0.0, weightSum = 0.0;
+    float prev = t0;
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        // Quadratic spacing: fine steps where the ray enters the layer, coarse ones far away.
+        float f = (float(i) + 1.0) / float(MAX_STEPS);
+        float t = t0 + (t1 - t0) * f * f;
+        float dt = t - prev;
+        float ts = prev + dt * jitter;
+        prev = t;
+        vec3 p = cam + dir * ts;
+        float r = length(p);
+        float ph = r - R;
+        vec4 w = weatherAtPoint(p);
+        float lod = clamp(log2(max(dt, 1.0) / COVERAGE_TEXEL), 0.0, 4.0);
+        float density = cloudDensityW(p, ph, lod, true, w);
+        if (density < 0.01) continue;
+
+        // Light from the key light: optical depth through the cloud towards it (coverage only, no erosion; the
+        // weather barely changes over the light march, so this step's is reused).
+        float od = 0.0, prevD = 0.0;
+        for (int k = 0; k < LIGHT_STEPS; ++k) {
+            vec3 q = p + L * LIGHT_DIST[k];
+            float qh = length(q) - R;
+            od += cloudDensityW(q, qh, 1.0, false, w) * (LIGHT_DIST[k] - prevD);
+            prevD = LIGHT_DIST[k];
+        }
+        float sunMu = dot(p, L) / r;
+        vec3 sunLight = keyIllum * sunTransmittance(ph, sunMu);
+
+        // Multiple scattering, approximated by octaves of weaker extinction and a flatter phase function
+        // (Wrenninge et al.), plus a gain for the light the octaves still miss: thick clouds should come
+        // out close to white in sunlight.
+        float scatter = 0.0;
+        float a = 1.0, b = 1.0;
+        for (int o = 0; o < 4; ++o) {
+            scatter += a * octavePhase[o] * exp(-sigma * od * b);
+            a *= 0.65; b *= 0.35;
+        }
+        scatter *= MULTI_SCATTER_GAIN;
+        float h01 = (ph - cloudBase()) / (cloudTop() - cloudBase());
+        vec3 skyAmbient = mix(ambientEnds[0], ambientEnds[1], (ts - t0) / max(t1 - t0, 1.0));
+        // Rain clouds are dark underneath: thick, and shading their own base.
+        vec3 ambient = skyAmbient * mix(0.35, 1.0, h01) * mix(1.0, 0.55, w.b);
+
+        // Rain clouds are denser, too.
+        float ext = sigma * density * mix(1.0, 1.6, w.b);
+        vec3 S = ext * (sunLight * scatter + ambient);
+        float stepT = exp(-ext * dt);
+        lum += trans * (S - S * stepT) / ext;
+        weightedDist += ts * trans * (1.0 - stepT);
+        weightSum += trans * (1.0 - stepT);
+        trans *= stepT;
+        if (trans < 0.01) break;
+    }
+
+    // Aerial perspective at the cloud's mean distance.
+    float dist = t0;
+    if (weightSum > 0.0) {
+        dist = weightedDist / weightSum;
+        vec3 inscatter, transmit;
+        aerialPerspective(screenUv, dist, inscatter, transmit);
+        float opacity = 1.0 - trans;
+        lum = lum * transmit + inscatter * opacity;
+    }
+    // The curtains lie in front of the cloud layer.
+    lum = curtainLum + curtainTrans * lum;
+    if (curtainTrans < 0.5) dist = curtainDist;
+    imageStore(outColor, qpx, vec4(lum, curtainTrans * trans));
+    imageStore(outDist, qpx, vec2(dist, viewZ).xyxy);
+}

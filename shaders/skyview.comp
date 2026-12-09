@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "atmosphere.glsl"
+
+// Sky radiance around the camera (latitude/longitude relative to the sun, or the moon). Every frame.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 2, binding = 3, rgba16f) uniform writeonly image2D outSunLut;
+layout(set = 2, binding = 10, rgba16f) uniform writeonly image2D outMoonLut;
+// light 0: the sunlit sky, 1: the moonlit sky (the same LUT layout, around the moon's direction).
+layout(push_constant) uniform Push { int light; } pc;
+
+const int STEPS = 30;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(SKYVIEW_SIZE)))) return;
+    float h = frame.atmoRadii.z;
+    float viewMu, lightViewCos;
+    skyViewParams((vec2(px) + 0.5) / SKYVIEW_SIZE, h, viewMu, lightViewCos);
+
+    bool moon = pc.light == 1;
+    vec3 L = moon ? frame.moonDir.xyz : frame.sunDir.xyz;
+    vec3 illum = moon ? frame.moonIllum.rgb : frame.sunIllum.rgb;
+
+    // Local frame: up = +z, the light in the xz plane.
+    vec3 up = normalize(frame.cameraPos.xyz);
+    float sunMu = dot(up, L);
+    vec3 sunDir = vec3(sqrt(max(1.0 - sunMu * sunMu, 0.0)), 0.0, sunMu);
+    float s = sqrt(max(1.0 - viewMu * viewMu, 0.0));
+    vec3 dir = vec3(s * lightViewCos, s * sqrt(max(1.0 - lightViewCos * lightViewCos, 0.0)), viewMu);
+    vec3 pos = vec3(0.0, 0.0, groundRadius() + h);
+
+    vec3 lum = vec3(0.0), trans = vec3(1.0);
+    float t0, t1;
+    if (atmosphereSegment(h, viewMu, t0, t1)) integrateScattering(pos, dir, sunDir, illum, t0, t1, STEPS, lum, trans);
+    if (moon) imageStore(outMoonLut, px, vec4(lum, 1.0));
+    else imageStore(outSunLut, px, vec4(lum, 1.0));
+}

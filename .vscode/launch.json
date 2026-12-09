@@ -1,0 +1,61 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "WorldThing",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/WorldThing",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "build",
+            "MIMode": "gdb",
+            "setupCommands": [
+                {
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "The .NET runtime uses SIGRTMIN to suspend threads for GC",
+                    "text": "handle SIG34 nostop noprint pass",
+                    "ignoreFailures": true
+                }
+            ]
+        },
+        {
+            "name": "WorldThing (start in orbit)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/WorldThing",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "build",
+            "MIMode": "gdb",
+            "environment": [
+                {
+                    "name": "WORLDTHING_START_ALT",
+                    "value": "30000"
+                },
+                {
+                    "name": "WORLDTHING_LOG",
+                    "value": "1"
+                }
+            ],
+            "setupCommands": [
+                {
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "The .NET runtime uses SIGRTMIN to suspend threads for GC",
+                    "text": "handle SIG34 nostop noprint pass",
+                    "ignoreFailures": true
+                }
+            ]
+        },
+        {
+            "name": "C# scripts (attach to running game)",
+            "type": "coreclr",
+            "request": "attach",
+            "processName": "WorldThing"
+        }
+    ]
+}

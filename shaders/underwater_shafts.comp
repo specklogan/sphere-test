@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "atmosphere.glsl"
+#include "clouds.glsl"
+#include "underwater.glsl"
+
+// Underwater light shafts at half resolution (the cloud images' size): rgb = in-scattered light, a = the view
+// depth the march used (the farthest of the 2x2 full-res pixels), for the depth-aware upsample in
+// underwater.frag. The start point is jittered per frame, and TAA averages the noise away.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 2, binding = 20, rgba16f) uniform writeonly image2D outShafts;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outShafts);
+    if (any(greaterThanEqual(px, size))) return;
+
+    ivec2 full = px * 2;
+    ivec2 maxFull = ivec2(frame.viewport.xy) - 1;
+    float d = min(min(texelFetch(sceneDepth, min(full, maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 0), maxFull), 0).r),
+                  min(texelFetch(sceneDepth, min(full + ivec2(0, 1), maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 1), maxFull), 0).r));
+    float viewZ = viewDepthFromDepth(d);
+    vec2 screenUv = (vec2(full) + 1.0) * frame.viewport.zw;
+    vec3 ray = viewRayFromNdc(screenUv * 2.0 - 1.0);
+    float rayScale = length(ray);
+
+    UnderwaterLight u = underwaterLight();
+    vec3 shafts = vec3(0.0);
+    if (shaftsVisible(u)) {
+        float jitter = ign(vec2(px) + float(int(frame.misc.y) & 63) * vec2(5.588, 3.317));
+        shafts = shaftLight(u, ray / rayScale, viewZ * rayScale, jitter);
+    }
+    imageStore(outShafts, px, vec4(shafts, min(viewZ, 60000.0)));
+}

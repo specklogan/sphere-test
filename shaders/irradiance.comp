@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "atmosphere.glsl"
+
+// Sky light on an upward-facing surface per (light cos-zenith, altitude), stored as E / pi (the radiance of a
+// white Lambertian surface) per unit illuminance of the light, so the sun and the moon share it. Once at
+// startup; the terrain and clouds use it as ambient light, so the night side of the planet stays dark even when
+// the camera is on the day side.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 2, binding = 2, rgba16f) uniform writeonly image2D outLut;
+
+const int DIRECTIONS = 64;
+const int STEPS = 16;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(IRRADIANCE_SIZE)))) return;
+    vec2 uv = clamp(subUvToUnit((vec2(px) + 0.5) / IRRADIANCE_SIZE, IRRADIANCE_SIZE), 0.0, 1.0);
+    float sunMu = uv.x * 2.0 - 1.0;
+    float h = max(uv.y * uv.y * topAltitude(), 0.5);
+    vec3 pos = vec3(0.0, 0.0, groundRadius() + h);
+    vec3 sunDir = vec3(sqrt(max(1.0 - sunMu * sunMu, 0.0)), 0.0, sunMu);
+
+    // Cosine-distributed directions over the upper hemisphere: E / pi is then the plain mean radiance.
+    vec3 sum = vec3(0.0);
+    for (int d = 0; d < DIRECTIONS; ++d) {
+        float u = (float(d) + 0.5) / float(DIRECTIONS);
+        float r = sqrt(u);
+        float phi = float(d) * 2.39996323;
+        vec3 dir = vec3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u, 0.0)));
+        float t0, t1;
+        if (!atmosphereSegment(h, dir.z, t0, t1)) continue;
+        vec3 lum = vec3(0.0), trans = vec3(1.0);
+        integrateScattering(pos, dir, sunDir, vec3(1.0), t0, t1, STEPS, lum, trans);  // per unit illuminance
+        sum += lum;
+    }
+    imageStore(outLut, px, vec4(sum / float(DIRECTIONS), 1.0));
+}

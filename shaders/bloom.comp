@@ -1,0 +1,135 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+// Bloom over a half-resolution mip chain (after Jimenez, "Next Generation Post Processing in Call of Duty: AW").
+//   mode 0: prefilter the HDR scene into mip 0: exposure, soft threshold, firefly-resistant 4x4 average.
+//   mode 1: downsample mip level-1 into mip level (13 taps).
+//   mode 2: upsample mip level+1 with a tent filter and add it onto mip level.
+// After the chain, mip 0 holds the glow; tonemap.frag adds it in.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 1, binding = 1) uniform sampler2D hdrImage;  // full res, nearest
+layout(set = 2, binding = 11, rgba16f) uniform image2D mip0;
+layout(set = 2, binding = 12, rgba16f) uniform image2D mip1;
+layout(set = 2, binding = 13, rgba16f) uniform image2D mip2;
+layout(set = 2, binding = 14, rgba16f) uniform image2D mip3;
+layout(set = 2, binding = 15, rgba16f) uniform image2D mip4;
+layout(set = 2, binding = 16, rgba16f) uniform image2D mip5;
+
+layout(push_constant) uniform Push {
+    int mode;
+    int level;
+} pc;
+
+// Brightest a half-res bloom texel may be (display units): the sun's disc would otherwise swamp the screen.
+const float MAX_BLOOM = 120.0;
+
+ivec2 mipSize(int l) {
+    switch (l) {
+        case 0: return imageSize(mip0);
+        case 1: return imageSize(mip1);
+        case 2: return imageSize(mip2);
+        case 3: return imageSize(mip3);
+        case 4: return imageSize(mip4);
+        default: return imageSize(mip5);
+    }
+}
+
+vec4 loadMip(int l, ivec2 p) {
+    switch (l) {
+        case 0: return imageLoad(mip0, p);
+        case 1: return imageLoad(mip1, p);
+        case 2: return imageLoad(mip2, p);
+        case 3: return imageLoad(mip3, p);
+        case 4: return imageLoad(mip4, p);
+        default: return imageLoad(mip5, p);
+    }
+}
+
+void storeMip(int l, ivec2 p, vec4 v) {
+    switch (l) {
+        case 0: imageStore(mip0, p, v); break;
+        case 1: imageStore(mip1, p, v); break;
+        case 2: imageStore(mip2, p, v); break;
+        case 3: imageStore(mip3, p, v); break;
+        case 4: imageStore(mip4, p, v); break;
+        default: imageStore(mip5, p, v); break;
+    }
+}
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 prefilter(ivec2 px) {
+    // 4x4 full-res texels with tent weights, each weighted down by its brightness (Karis) so single
+    // bright pixels don't flicker as they move.
+    ivec2 maxP = ivec2(frame.viewport.xy) - 1;
+    const float w1[4] = float[](1.0, 3.0, 3.0, 1.0);
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            vec3 c = texelFetch(hdrImage, clamp(px * 2 + ivec2(x - 1, y - 1), ivec2(0), maxP), 0).rgb * frame.misc.x;
+            if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);  // one bad pixel would wipe out a whole tile
+            float w = w1[x] * w1[y] / (1.0 + luma(c));
+            sum += c * w;
+            wsum += w;
+        }
+    vec3 c = sum / wsum;
+    // Soft threshold (quadratic knee).
+    float threshold = frame.detail.w;
+    float knee = threshold * 0.5;
+    float br = max(c.r, max(c.g, c.b));
+    float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee + 1e-5);
+    c *= max(soft, br - threshold) / max(br, 1e-5);
+    float l = luma(c);
+    if (l > MAX_BLOOM) c *= MAX_BLOOM / l;
+    return c;
+}
+
+vec3 downsample(int src, vec2 uv, vec2 texel) {
+    float lod = float(src);
+    vec3 a = textureLod(bloomTex, uv + texel * vec2(-2.0, 2.0), lod).rgb;
+    vec3 b = textureLod(bloomTex, uv + texel * vec2(0.0, 2.0), lod).rgb;
+    vec3 c = textureLod(bloomTex, uv + texel * vec2(2.0, 2.0), lod).rgb;
+    vec3 d = textureLod(bloomTex, uv + texel * vec2(-2.0, 0.0), lod).rgb;
+    vec3 e = textureLod(bloomTex, uv, lod).rgb;
+    vec3 f = textureLod(bloomTex, uv + texel * vec2(2.0, 0.0), lod).rgb;
+    vec3 g = textureLod(bloomTex, uv + texel * vec2(-2.0, -2.0), lod).rgb;
+    vec3 h = textureLod(bloomTex, uv + texel * vec2(0.0, -2.0), lod).rgb;
+    vec3 i = textureLod(bloomTex, uv + texel * vec2(2.0, -2.0), lod).rgb;
+    vec3 j = textureLod(bloomTex, uv + texel * vec2(-1.0, 1.0), lod).rgb;
+    vec3 k = textureLod(bloomTex, uv + texel * vec2(1.0, 1.0), lod).rgb;
+    vec3 l = textureLod(bloomTex, uv + texel * vec2(-1.0, -1.0), lod).rgb;
+    vec3 m = textureLod(bloomTex, uv + texel * vec2(1.0, -1.0), lod).rgb;
+    return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+}
+
+vec3 upsample(int src, vec2 uv, vec2 texel) {
+    float lod = float(src);
+    vec3 s = textureLod(bloomTex, uv, lod).rgb * 4.0;
+    s += (textureLod(bloomTex, uv + texel * vec2(-1.0, 0.0), lod).rgb + textureLod(bloomTex, uv + texel * vec2(1.0, 0.0), lod).rgb +
+          textureLod(bloomTex, uv + texel * vec2(0.0, -1.0), lod).rgb + textureLod(bloomTex, uv + texel * vec2(0.0, 1.0), lod).rgb) * 2.0;
+    s += textureLod(bloomTex, uv + texel * vec2(-1.0, -1.0), lod).rgb + textureLod(bloomTex, uv + texel * vec2(1.0, -1.0), lod).rgb +
+         textureLod(bloomTex, uv + texel * vec2(-1.0, 1.0), lod).rgb + textureLod(bloomTex, uv + texel * vec2(1.0, 1.0), lod).rgb;
+    return s / 16.0;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = mipSize(pc.level);
+    if (any(greaterThanEqual(px, size))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    if (pc.mode == 0) {
+        storeMip(0, px, vec4(prefilter(px), 1.0));
+    } else if (pc.mode == 1) {
+        vec2 texel = 1.0 / vec2(mipSize(pc.level - 1));
+        storeMip(pc.level, px, vec4(downsample(pc.level - 1, uv, texel), 1.0));
+    } else {
+        vec2 texel = 1.0 / vec2(mipSize(pc.level + 1));
+        vec3 sum = loadMip(pc.level, px).rgb + upsample(pc.level + 1, uv, texel);
+        storeMip(pc.level, px, vec4(sum, 1.0));
+    }
+}

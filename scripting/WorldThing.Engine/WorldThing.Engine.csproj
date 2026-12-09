@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Hosted by the C++ engine through hostfxr; loaded once for the life of the process. -->
+  <PropertyGroup>
+    <AssemblyName>WorldThing.Engine</AssemblyName>
+    <!-- Emits WorldThing.Engine.runtimeconfig.json, which the native host starts the runtime from. -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+</Project>

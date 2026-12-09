@@ -1,0 +1,8 @@
+build/
+build-*/
+dist/
+.cache/
+compile_commands.json
+scripting/**/bin/
+scripting/**/obj/
+__pycache__/

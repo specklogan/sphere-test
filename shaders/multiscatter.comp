@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "atmosphere.glsl"
+
+// Multiple-scattering contribution psi_ms per (sun cos-zenith, altitude) (Hillaire 2020, section 5.5): the
+// second-order light from all directions with an isotropic phase, summed as a geometric series. Once at startup.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 2, binding = 1, rgba16f) uniform writeonly image2D outLut;
+
+const int DIRECTIONS = 64;
+const int STEPS = 20;
+const vec3 GROUND_ALBEDO = vec3(0.3);
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(MULTISCATTER_SIZE)))) return;
+    vec2 uv = clamp(subUvToUnit((vec2(px) + 0.5) / MULTISCATTER_SIZE, MULTISCATTER_SIZE), 0.0, 1.0);
+    float sunMu = uv.x * 2.0 - 1.0;
+    float h = max(uv.y * topAltitude(), 1.0);
+    float R = groundRadius();
+    vec3 pos = vec3(0.0, 0.0, R + h);
+    vec3 sunDir = vec3(sqrt(max(1.0 - sunMu * sunMu, 0.0)), 0.0, sunMu);
+    const float isotropic = 1.0 / (4.0 * PI);
+
+    vec3 lumTotal = vec3(0.0), fmsTotal = vec3(0.0);
+    for (int d = 0; d < DIRECTIONS; ++d) {
+        // Fibonacci sphere.
+        float z = 1.0 - 2.0 * (float(d) + 0.5) / float(DIRECTIONS);
+        float phi = float(d) * 2.39996323;
+        float s = sqrt(max(1.0 - z * z, 0.0));
+        vec3 dir = vec3(s * cos(phi), s * sin(phi), z);
+
+        float t0, t1;
+        if (!atmosphereSegment(h, z, t0, t1)) continue;
+        bool hitsGround = raySphere(h, z, 0.0).x > 0.0;
+        vec3 lum = vec3(0.0), fms = vec3(0.0), trans = vec3(1.0);
+        float dt = (t1 - t0) / float(STEPS);
+        for (int i = 0; i < STEPS; ++i) {
+            vec3 p = pos + dir * (t0 + (float(i) + 0.5) * dt);
+            float r = length(p);
+            float ph = r - R;
+            Medium m = sampleMedium(ph);
+            vec3 scattering = m.rayleigh + vec3(m.mie);
+            vec3 stepT = exp(-m.extinction * dt);
+            vec3 ext = max(m.extinction, vec3(1e-9));
+            vec3 S = sunTransmittance(ph, dot(p, sunDir) / r) * scattering * isotropic;
+            lum += trans * (S - S * stepT) / ext;
+            fms += trans * (scattering - scattering * stepT) / ext;
+            trans *= stepT;
+        }
+        if (hitsGround) {
+            vec3 g = pos + dir * t1;
+            vec3 n = normalize(g);
+            lum += trans * sunTransmittance(0.0, dot(n, sunDir)) * max(dot(n, sunDir), 0.0) * GROUND_ALBEDO / PI;
+        }
+        lumTotal += lum;
+        fmsTotal += fms;
+    }
+    // Integrals over the sphere with the isotropic phase: the mean over directions.
+    vec3 L2 = lumTotal / float(DIRECTIONS);
+    vec3 fms = fmsTotal / float(DIRECTIONS) * (4.0 * PI) * isotropic;
+    vec3 psi = L2 / max(1.0 - fms, vec3(1e-3));
+    imageStore(outLut, px, vec4(psi, 1.0));
+}

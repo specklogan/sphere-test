@@ -1,0 +1,109 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "terrain.glsl"
+
+// GPU culling of terrain clusters: one workgroup per candidate node (the nodes the LOD walk draws this frame).
+// Each cluster that survives the frustum and its normal cone (all faces turned away) becomes an indexed indirect
+// draw, in a solid or a cut-out list (Renderer::recordTerrainCull). With occlusion culling it runs twice:
+//  - early: draws the clusters that were visible last frame (their bit in the visibility buffer);
+//  - late, after a depth pyramid was built from what the early pass drew: tests every cluster against it,
+//    records which are visible for the next frame, and draws those the early pass did not.
+// Without occlusion culling (off, or not paying in this view) one pass draws everything that survives the
+// frustum and cone tests, and records that as visible.
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SlotBuf { uint s[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer CmdBuf { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CountBuf { uint c[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer VisBuf { uint v[]; };
+
+const uint kVisWords = 8u;  // visibility bits per node slot: clusters past 256 always count as not visible before
+
+layout(push_constant) uniform Push {
+    uvec2 nodeTable;
+    uvec2 candidates;
+    uvec2 commands;    // 4 * maxDraws VkDrawIndexedIndirectCommand: early solid, early cut-out, late solid, late cut-out
+    uvec2 counts;      // the four lists' draw counts, faces drawn, clusters tested, clusters occluded
+    uvec2 visibility;  // kVisWords per node slot
+    uint candidateCount;
+    uint maxDraws;
+    uint flags;      // bit 0: cone culling, bit 1: early pass, bit 2: late pass (occlusion against the pyramid)
+    uint hizSize;    // pyramid level 0: width | height << 16
+    uint hizLevels;
+    uint pad;
+} pc;
+
+#include "hiz.glsl"
+
+void main() {
+    if (gl_WorkGroupID.x >= pc.candidateCount) return;
+    uint slot = SlotBuf(pc.candidates).s[gl_WorkGroupID.x];
+    TerrainNode node = loadNode(pc.nodeTable, slot);
+    vec3 offset = nodeOffset(node, frame.camHi, frame.camLo);
+    F4Buf clusters = F4Buf(node.clusters);
+    CountBuf counts = CountBuf(pc.counts);
+    CmdBuf cmds = CmdBuf(pc.commands);
+
+    for (uint i = gl_LocalInvocationID.x; i < node.clusterCount; i += 64u) {
+        vec4 sphere = clusters.v[i * 3u];
+        vec4 cone = clusters.v[i * 3u + 1u];
+        uvec4 range = floatBitsToUint(clusters.v[i * 3u + 2u]);  // first face, count, segment
+        vec3 c = offset + sphere.xyz;  // camera-relative: the camera is at the origin
+        float r = sphere.w;
+
+        bool visible = true;
+        for (int p = 0; p < 5 && visible; ++p) {
+            vec4 plane = frame.frustum[p];
+            visible = dot(plane.xyz, c) + plane.w >= -r;  // planes are normalised
+        }
+        // Normal cone: every face points away from the camera when, for the cone axis a and half-angle t, the
+        // angle f between a and the direction to the cluster satisfies |c| cos(f + t) >= r.
+        if (visible && (pc.flags & 1u) != 0u && cone.w > 0.0) {
+            float d = length(c);
+            if (d > r) {
+                float cosF = dot(c, cone.xyz) / d;
+                float sinF = sqrt(max(1.0 - cosF * cosF, 0.0));
+                float sinT = sqrt(max(1.0 - cone.w * cone.w, 0.0));
+                if (d * (cosF * cone.w - sinF * sinT) >= r) visible = false;
+            }
+        }
+        bool early = (pc.flags & 2u) != 0u, late = (pc.flags & 4u) != 0u;
+        uint word = slot * kVisWords + (i >> 5u), bit = 1u << (i & 31u);
+        bool tracked = i < kVisWords * 32u;
+        bool wasVisible = tracked && (VisBuf(pc.visibility).v[word] & bit) != 0u;
+        if (early) {
+            if (!visible || !wasVisible) continue;
+        } else if (late) {
+            atomicAdd(counts.c[5], 1u);
+            if (visible && occludedByHiZ(c, r)) {
+                visible = false;
+                atomicAdd(counts.c[6], 1u);
+            }
+            if (tracked && visible != wasVisible) {
+                if (visible) atomicOr(VisBuf(pc.visibility).v[word], bit);
+                else atomicAnd(VisBuf(pc.visibility).v[word], ~bit);
+            }
+            if (!visible || wasVisible) continue;  // drawn by the early pass
+        } else {  // single pass: keeps the bits current, so the next early pass starts from what is in view
+            atomicAdd(counts.c[5], 1u);
+            if (tracked && visible != wasVisible) {
+                if (visible) atomicOr(VisBuf(pc.visibility).v[word], bit);
+                else atomicAnd(VisBuf(pc.visibility).v[word], ~bit);
+            }
+            if (!visible) continue;
+        }
+
+        uint list = (late ? 2u : 0u) + (range.z <= 1u ? 0u : 1u);  // segments Unlit, Lit: solid; Leaves, NoShadow: cut-out
+        uint index = atomicAdd(counts.c[list], 1u);
+        if (index >= pc.maxDraws) continue;
+        uint at = (list * pc.maxDraws + index) * 5u;
+        cmds.v[at + 0u] = range.y * 6u;  // indexCount
+        cmds.v[at + 1u] = 1u;            // instanceCount
+        cmds.v[at + 2u] = 0u;            // firstIndex
+        cmds.v[at + 3u] = range.x * 4u;  // vertexOffset
+        cmds.v[at + 4u] = slot;          // firstInstance: the node
+        atomicAdd(counts.c[4], range.y);
+    }
+}

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Gameplay scripts. Hot-reloaded by the engine whenever Game.dll is rebuilt:
+         dotnet build scripting/Game -o build/scripts -->
+  <PropertyGroup>
+    <AssemblyName>Game</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Private=false: the engine assembly is already loaded by the host; never copy or reload it. -->
+    <ProjectReference Include="../WorldThing.Engine/WorldThing.Engine.csproj" Private="false" />
+  </ItemGroup>
+</Project>

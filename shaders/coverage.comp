@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "noise.glsl"
+
+// Cloud cell cubemap, once at startup: r = cell noise (puffy cells with fractal edges, spread over 0..1 so the
+// weather's coverage maps onto the share of sky covered), g = small-scale cloud type variation. Where clouds
+// form at all comes from the weather cube (weather.comp). Noise is evaluated on the 3D direction, so the sphere
+// has no seams. Frequencies are per planet circumference: at the cloud layer (~44k blocks radius) frequency f
+// gives features ~44000 / f blocks across.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 2, binding = 6, rgba8) uniform writeonly image2DArray outCube;
+
+vec3 cubeDir(int face, vec2 uv) {
+    vec2 st = uv * 2.0 - 1.0;
+    float s = st.x, t = st.y;
+    if (face == 0) return vec3(1.0, -t, -s);
+    if (face == 1) return vec3(-1.0, -t, s);
+    if (face == 2) return vec3(s, 1.0, t);
+    if (face == 3) return vec3(s, -1.0, -t);
+    if (face == 4) return vec3(s, -t, 1.0);
+    return vec3(-s, -t, -1.0);
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    ivec2 size = imageSize(outCube).xy;
+    if (any(greaterThanEqual(id.xy, size))) return;
+    vec3 dir = normalize(cubeDir(id.z, (vec2(id.xy) + 0.5) / vec2(size)));
+
+    vec3 warp = vec3(fbm(dir * 3.0 + 11.0, 3, 0.0), fbm(dir * 3.0 + 23.0, 3, 0.0), fbm(dir * 3.0 + 37.0, 3, 0.0));
+    // Groups of cells (a few km), so even uniform weather is not uniformly speckled.
+    float groups = fbm(dir * 14.0 + warp * 0.8, 3, 0.0) * 0.5 + 0.5;
+    // Cloud bodies: puffy cells with fractal edges.
+    vec3 q = dir * 40.0 + warp * 3.0;
+    float cells = 1.0 - worley(q, 0.0);
+    float detail = fbm(dir * 70.0 + warp, 4, 0.0) * 0.5 + 0.5;
+    float raw = groups * 0.35 + cells * 0.4 + detail * 0.3;
+    float cov = clamp((raw - 0.55) * 3.0 + 0.5, 0.0, 1.0);
+    float type = smoothstep(0.3, 0.7, fbm(dir * 9.0 + 5.0, 3, 0.0) * 0.5 + 0.5);
+    imageStore(outCube, id, vec4(cov, type, 0.0, 1.0));
+}

@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+#include "common.glsl"
+#include "noise.glsl"
+
+// The weather cubemap, in the planet frame (src/Weather.h):
+//   r = cloud coverage 0..1, g = cloud type (0 flat stratus .. 1 towering cumulonimbus),
+//   b = precipitation rate 0..1, a = share of it that falls as snow.
+// The climate (climateCube: precipitation, temperature, elevation) sets how cloudy and wet a place tends to be;
+// weather fronts (slowly drifting, evolving noise) decide when. One face is recomputed per frame (all six at
+// the start), so each is at most six frames old: the weather moves far too slowly for that to show.
+//
+// mode 1: one workgroup reads the weather at the camera back for the CPU (Weather::update).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 2, binding = 21, rgba8) uniform writeonly image2DArray outWeather;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer ProbeBuf { vec4 v; };
+
+layout(push_constant) uniform Push {
+    int mode;
+    int face;     // mode 0: the first cube face to compute (the dispatch's z adds to it)
+    uvec2 probe;  // mode 1: where to write the camera's weather
+} pc;
+
+const float SIN_TILT = 0.39875;  // sin(23.5 degrees): the planet's axial tilt
+const float SEASON_AMPLITUDE = 14.0;  // degrees C at the poles (atmosphere::kSeasonAmplitude)
+const float LAPSE = 0.036;            // degrees C per block (WorldMap::kLapse)
+
+vec3 cubeDir(int face, vec2 uv) {
+    vec2 st = uv * 2.0 - 1.0;
+    float s = st.x, t = st.y;
+    if (face == 0) return vec3(1.0, -t, -s);
+    if (face == 1) return vec3(-1.0, -t, s);
+    if (face == 2) return vec3(s, 1.0, t);
+    if (face == 3) return vec3(s, -1.0, -t);
+    if (face == 4) return vec3(s, -t, 1.0);
+    return vec3(-s, -t, -1.0);
+}
+
+vec4 forcedWeather(int mode) {
+    if (mode == 1) return vec4(0.08, 0.0, 0.0, 0.0);   // clear
+    if (mode == 2) return vec4(0.6, 0.35, 0.0, 0.0);   // cloudy
+    if (mode == 3) return vec4(0.9, 0.45, 0.6, 0.0);   // rain
+    if (mode == 4) return vec4(0.96, 1.0, 1.0, 0.0);   // storm
+    return vec4(0.88, 0.3, 0.7, 1.0);                  // snow
+}
+
+vec4 weatherAt(vec3 dir) {
+    int forced = int(frame.weatherParams.z + 0.5);
+    if (forced > 0) return forcedWeather(forced);
+
+    vec4 climate = textureLod(climateCube, dir, 0.0);
+    float precip = climate.r;
+    float temp0 = climate.g * 90.0 - 45.0;
+    float elevation = climate.b * 800.0;
+
+    // Fronts: drifting with the large-scale flow (weatherRow) and evolving (the domain slides through the noise).
+    vec3 q = vec3(dot(frame.weatherRow[0].xyz, dir), dot(frame.weatherRow[1].xyz, dir), dot(frame.weatherRow[2].xyz, dir));
+    vec3 evolve = vec3(0.0, frame.weatherParams.x, frame.weatherParams.x * 0.61);
+    vec3 warp = vec3(gradientNoise(q * 2.5 + evolve * 0.5 + 3.1, 0.0), gradientNoise(q * 2.5 + evolve * 0.5 + 9.7, 0.0),
+                     gradientNoise(q * 2.5 + evolve * 0.5 + 17.3, 0.0));
+    float f = fbm(q * 6.0 + warp * 0.6 + evolve, 3, 0.0);
+    float front = smoothstep(-0.26, 0.26, f);
+
+    // Coverage: the climate's typical cloudiness, swung up and down by the fronts (more so where it is wet).
+    float baseCov = mix(0.15, 0.72, precip);
+    float cov = clamp(baseCov + (front - 0.5) * 1.3 * mix(0.5, 1.0, precip), 0.0, 1.0);
+
+    // Surface temperature now: lapse rate over the land's elevation, plus the season (the sun's declination;
+    // summer in the hemisphere it stands over, stronger towards the poles).
+    float tSurf = temp0 - LAPSE * elevation + SEASON_AMPLITUDE * dir.y * (frame.weatherParams.y / SIN_TILT);
+
+    // Type: towering convection where it is warm and wet, thick frontal cloud in strong systems, flat elsewhere
+    // (cold seas, the poles, fair weather).
+    float convective = smoothstep(16.0, 28.0, tSurf) * precip * smoothstep(0.3, 0.6, cov);
+    float frontal = smoothstep(0.72, 0.95, front) * 0.8;
+    float type = clamp(max(convective, frontal), 0.0, 1.0);
+
+    float rate = clamp((cov - 0.62) * 3.0, 0.0, 1.0) * mix(0.35, 1.0, type) * mix(0.4, 1.0, precip);
+    float snow = smoothstep(2.0, -2.0, tSurf);
+    return vec4(cov, type, rate, snow);
+}
+
+void main() {
+    if (pc.mode == 1) {
+        if (gl_LocalInvocationIndex != 0u) return;
+        // The cube as the clouds see it (what was last written), at the camera.
+        vec4 w = textureLod(weatherCube, frame.cameraPos.xyz, 0.0);
+        ProbeBuf(pc.probe).v = w.rbag;  // Weather::local's order: coverage, precipitation, snow, type
+        return;
+    }
+    ivec3 id = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, pc.face);
+    ivec2 size = imageSize(outWeather).xy;
+    if (any(greaterThanEqual(id.xy, size))) return;
+    vec3 dir = normalize(cubeDir(id.z, (vec2(id.xy) + 0.5) / vec2(size)));
+    imageStore(outWeather, id, weatherAt(dir));
+}

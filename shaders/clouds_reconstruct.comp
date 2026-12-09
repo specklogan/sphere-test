@@ -1,0 +1,142 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+// Half-res clouds from this frame's quarter of marched pixels (clouds.comp) and last frame's result. Every half-res
+// pixel is reprojected through the distance of the cloud it showed; the history is clamped to the range of
+// the new samples around it so moving cloud edges do not smear. Pixels marched this frame blend their new
+// sample in; the others keep the history, or, where it is unusable (off screen, disoccluded behind a terrain
+// silhouette, after a cut), take a depth-aware interpolation of the new samples.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 2, binding = 22, rgba16f) uniform writeonly image2D outColor0;
+layout(set = 2, binding = 23, rgba16f) uniform writeonly image2D outColor1;
+layout(set = 2, binding = 24, rg32f) uniform writeonly image2D outDist0;
+layout(set = 2, binding = 25, rg32f) uniform writeonly image2D outDist1;
+
+layout(push_constant) uniform Push {
+    int slot;
+} pc;
+
+const float NEW_WEIGHT = 0.5;  // a marched pixel's new sample vs its history (the march is jittered)
+
+ivec2 bayerOffset(int k) {
+    const ivec2 o[4] = ivec2[](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+    return o[k & 3];
+}
+
+void store(ivec2 px, vec4 c, vec2 dist) {
+    if (pc.slot == 0) {
+        imageStore(outColor0, px, c);
+        imageStore(outDist0, px, dist.xyxy);
+    } else {
+        imageStore(outColor1, px, c);
+        imageStore(outDist1, px, dist.xyxy);
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 halfSize = (ivec2(frame.viewport.xy) + 1) / 2;
+    if (any(greaterThanEqual(px, halfSize))) return;
+    ivec2 qsize = textureSize(cloudNewTex, 0);
+
+    // The scene depth this half-res pixel stands for (as clouds.comp: farthest of the 2x2).
+    ivec2 full = px * 2;
+    ivec2 maxFull = ivec2(frame.viewport.xy) - 1;
+    float d = min(min(texelFetch(sceneDepth, min(full, maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 0), maxFull), 0).r),
+                  min(texelFetch(sceneDepth, min(full + ivec2(0, 1), maxFull), 0).r,
+                      texelFetch(sceneDepth, min(full + ivec2(1, 1), maxFull), 0).r));
+    float viewZ = viewDepthFromDepth(d);
+
+    ivec2 off = bayerOffset(int(frame.misc.y));
+    ivec2 rel = px - off;
+    bool marched = all(equal(rel & 1, ivec2(0)));
+
+    // The new samples around: bilinear in the quarter grid (sample q sits at half-res pixel 2q + off), weighted by
+    // how well their scene depth matches ours, plus their range for clamping the history.
+    vec2 qf = vec2(rel) * 0.5;
+    ivec2 qBase = ivec2(floor(qf));
+    vec2 f = qf - vec2(qBase);
+    vec4 sum = vec4(0.0), lo = vec4(1e30), hi = vec4(-1e30);
+    float weightSum = 0.0, distSum = 0.0;
+    vec4 nearest = vec4(0.0, 0.0, 0.0, 1.0);
+    float nearestDist = 0.0, nearestDiff = 1e30;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 q = clamp(qBase + o, ivec2(0), qsize - 1);
+        vec4 c = texelFetch(cloudNewTex, q, 0);
+        vec2 nd = texelFetch(cloudNewDist, q, 0).xy;
+        float diff = abs(nd.y - viewZ) / max(viewZ, 1.0);
+        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        float w = (bilinear + 1e-3) / (1e-3 + diff);
+        sum += c * w;
+        distSum += nd.x * w;
+        weightSum += w;
+        if (diff < 0.1) {
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+        if (diff < nearestDiff) { nearestDiff = diff; nearest = c; nearestDist = nd.x; }
+    }
+    vec4 spatial = nearestDiff > 0.1 ? nearest : sum / max(weightSum, 1e-6);
+    float spatialDist = nearestDiff > 0.1 ? nearestDist : distSum / max(weightSum, 1e-6);
+    if (lo.x > hi.x) { lo = nearest; hi = nearest; }
+
+    // Nothing around (clear sky, ground short of any curtain): no cloud here either.
+    if (lo.a > 0.999 && hi.a > 0.999 && hi.r + hi.g + hi.b < 1e-4 && nearestDiff <= 0.1) {
+        store(px, vec4(0.0, 0.0, 0.0, 1.0), vec2(spatialDist, viewZ));
+        return;
+    }
+
+    vec4 newSample = spatial;
+    float newDist = spatialDist;
+    if (marched) {
+        ivec2 q = clamp(rel / 2, ivec2(0), qsize - 1);
+        newSample = texelFetch(cloudNewTex, q, 0);
+        newDist = texelFetch(cloudNewDist, q, 0).x;
+    }
+
+    // Last frame's view of the same cloud point.
+    bool historyOk = frame.prevCamDelta.w > 0.5;
+    vec4 history = vec4(0.0);
+    float histDist = newDist;
+    if (historyOk) {
+        float cloudDist = marched ? newDist : texelFetch(cloudHistPrevDist, px, 0).x;
+        vec2 screenUv = (vec2(full) + 1.0) * frame.viewport.zw;
+        vec3 ray = viewRayFromNdc(screenUv * 2.0 - 1.0);
+        vec3 dir = normalize(ray);
+        vec4 point = cloudDist < 1e5 ? vec4(dir * cloudDist, 1.0) : vec4(dir, 0.0);
+        vec2 prevUv;
+        historyOk = reprojectToPrev(point, prevUv) && all(greaterThanEqual(prevUv, vec2(0.0))) &&
+                    all(lessThanEqual(prevUv, vec2(1.0)));
+        if (historyOk) {
+            // The half-res grid's pixel centres sit at full-res pixel corners (2p + 1): convert.
+            vec2 halfPos = prevUv * frame.viewport.xy * 0.5 - 0.5;
+            ivec2 hp = clamp(ivec2(floor(halfPos + 0.5)), ivec2(0), halfSize - 1);
+            vec2 prevDist = texelFetch(cloudHistPrevDist, hp, 0).xy;
+            // Disocclusion: the scene depth there was something else (a silhouette moved across).
+            float sceneDiff = abs(prevDist.y - viewZ) / max(viewZ, 1.0);
+            historyOk = sceneDiff < 0.1 || (prevDist.y > 1e5 && viewZ > 1e5);
+            history = textureLod(cloudHistPrev, (halfPos + 0.5) / vec2(halfSize), 0.0);
+            histDist = prevDist.x;
+        }
+    }
+
+    vec4 result;
+    float dist;
+    if (historyOk) {
+        // Clamp to the new samples' range, opened up a little: the quarter grid is coarse, and a too tight
+        // clamp would throw away detail the history resolves.
+        vec4 margin = (hi - lo) * 0.25 + vec4(vec3(0.02 * max(max(hi.r, hi.g), hi.b)), 0.02);
+        history = clamp(history, lo - margin, hi + margin);
+        result = marched ? mix(history, newSample, NEW_WEIGHT) : history;
+        dist = marched ? newDist : histDist;
+    } else {
+        result = newSample;
+        dist = newDist;
+    }
+    store(px, result, vec2(dist, viewZ));
+}
