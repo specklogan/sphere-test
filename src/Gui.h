@@ -87,7 +87,7 @@ private:
         kPlaySelected, kCreateNew, kEdit, kDelete, kCancel,
         kGameMode, kCreate, kSaveEdit, kConfirmDelete, kDisplayMode, kGuiScale,
         kVideoSettings, kVideoDone, kPreset, kFov, kRenderDistance, kVsync, kShadows, kShadowDistance, kClouds,
-        kAntiAliasing, kBloom, kParticles, kWeather,
+        kAntiAliasing, kBloom, kParticles, kWater, kWeather,
     };
 
     struct TextField {

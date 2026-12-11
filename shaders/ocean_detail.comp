@@ -1,0 +1,112 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Small-scale ocean waves for the water shader: a tileable, animated field of OCEAN_DETAIL_WAVES waves over a tile of
+// OCEAN_TILE blocks (lattice u, v). Every wave has a whole number of cycles across the tile, so the field tiles
+// exactly at any time; water.frag samples it at two scales and rotations so the repeat never lines up.
+//
+// Each mip level is written analytically (gl_GlobalInvocationID.z = level): waves too short to show at that level are
+// left out, and their slope variance goes into alpha instead. Distant water then gets the right roughness (wider sun
+// glitter) without any shimmer.
+//
+// Mip 0 also updates the foam image in place: foam appears where the waves pinch into breaking crests and fades
+// slowly, so whitecaps leave streaks behind them.
+
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 2, binding = 27, rgba16f) uniform writeonly image2D outMip0;
+layout(set = 2, binding = 28, rgba16f) uniform writeonly image2D outMip1;
+layout(set = 2, binding = 29, rgba16f) uniform writeonly image2D outMip2;
+layout(set = 2, binding = 30, rgba16f) uniform writeonly image2D outMip3;
+layout(set = 2, binding = 31, rgba16f) uniform writeonly image2D outMip4;
+layout(set = 2, binding = 32, rgba16f) uniform writeonly image2D outMip5;
+layout(set = 2, binding = 33, r32f) uniform image2D foamImage;  // r32f: r16f storage needs an optional feature
+
+layout(push_constant) uniform Push {
+    float dt;      // seconds since the last update (foam decay)
+    int foamOn;    // 0: no foam persistence (lower water quality)
+    int pad0, pad1;
+} pc;
+
+void writeLevel(int level, ivec2 p, vec4 v) {
+    if (level == 0) imageStore(outMip0, p, v);
+    else if (level == 1) imageStore(outMip1, p, v);
+    else if (level == 2) imageStore(outMip2, p, v);
+    else if (level == 3) imageStore(outMip3, p, v);
+    else if (level == 4) imageStore(outMip4, p, v);
+    else imageStore(outMip5, p, v);
+}
+
+float hash11(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+
+void main() {
+    int level = int(gl_GlobalInvocationID.z);
+    int size = OCEAN_DETAIL_SIZE >> level;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size || p.y >= size) return;
+
+    vec2 x = (vec2(p) + 0.5) / float(size);  // tile coordinates 0..1
+    float t = frame.waterParams.x;
+    vec2 wind = frame.waterWind.xy;
+    float storm = frame.waterWind.z;
+    // A wave must span at least 4 texels of this level to be kept: at most size / 4 cycles across the tile.
+    float maxCycles = float(size) * 0.25;
+
+    vec2 slope = vec2(0.0);  // d(height)/d(block), lattice u and v
+    float height = 0.0;
+    float variance = 0.0;
+    float pinch = 0.0;
+    float pinchVar = 0.0;  // its variance over the tile (the waves have random phases)
+    const float tile = OCEAN_TILE;
+    float steep = mix(0.05, 0.16, storm);  // slope amplitude (k * A) of the dominant waves
+    for (int i = 0; i < OCEAN_DETAIL_WAVES; ++i) {
+        // Fixed wave table: 8 bands of wavelength, 8 jittered directions in each.
+        float band = float(i / 8);
+        float fi = float(i);
+        float angle = (float(i % 8) + hash11(fi + 3.1) * 0.8) * (TAU / 8.0) + band * 0.61;
+        float cycles = 5.0 * pow(1.52, band) * (1.0 + 0.25 * (hash11(fi + 17.7) - 0.5));
+        vec2 m = round(vec2(cos(angle), sin(angle)) * cycles);
+        if (m == vec2(0.0)) m = vec2(1.0, 0.0);
+        vec2 dir = normalize(m);
+        float kTile = length(m);              // cycles across the tile
+        float k = TAU * kTile / tile;         // radians per block
+        // Directional spreading about the wind: waves running against it are weak.
+        float c = dot(dir, wind);
+        float spread = mix(0.12, 1.0, pow(clamp(c * 0.5 + 0.5, 0.0, 1.0), 2.0));
+        // The longest band overlaps the Gerstner wind sea: keep it gentle. Short ripples shrink in calm weather.
+        float bandWeight = band < 0.5 ? 0.45 : mix(1.0, mix(0.55, 0.9, storm), band / 7.0);
+        float ka = steep * spread * bandWeight * 0.35;
+        if (kTile > maxCycles) {
+            variance += 0.5 * ka * ka;
+            continue;
+        }
+        float omega = sqrt(9.8 * k) * 0.85;
+        float theta = TAU * dot(m, x) - omega * t + hash11(fi + 41.3) * TAU;
+        float sn = sin(theta), cs = cos(theta);
+        float a = ka / k;
+        height += a * sn;
+        slope += dir * (ka * cs);
+        // Only waves of a few blocks and longer break into foam: the short ones would speckle it texel by texel.
+        if (kTile <= 26.0) {
+            pinch += ka * 1.6 * sn;
+            pinchVar += 0.5 * (ka * 1.6) * (ka * 1.6);
+        }
+    }
+    writeLevel(level, p, vec4(slope, height, variance));
+
+    if (level == 0) {
+        float foam = 0.0;
+        if (pc.foamOn != 0) {
+            // Breaking: where the crests pinch hardest, measured against how much the field pinches anywhere (its
+            // standard deviation). In calm weather only rare peaks break; in a storm a good share of the crests do.
+            float sigma = sqrt(pinchVar);
+            float a = mix(3.0, 1.85, smoothstep(0.2, 1.0, storm));
+            float source = smoothstep(a * sigma, (a + 0.8) * sigma, pinch) * smoothstep(0.2, 0.45, storm);
+            float decay = exp(-pc.dt / mix(1.2, 3.5, storm));
+            foam = max(imageLoad(foamImage, p).r * decay, source);
+        }
+        imageStore(foamImage, p, vec4(foam));
+    }
+}

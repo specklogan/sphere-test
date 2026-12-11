@@ -25,7 +25,8 @@ struct VideoSettings {
     int clouds = 2;            // 0 off, 1 fast, 2 fancy
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     bool bloom = true;
-    int particles = 1;         // rain and snow: 0 fewer, 1 all
+    int particles = 1;         // rain and snow (and sea spray): 0 fewer, 1 all
+    int water = 2;             // 0 low (detail waves), 1 medium (+ lasting foam, slicks), 2 high (+ reflections, refraction)
 
     static constexpr int kMinFov = 50, kMaxFov = 110;
     static constexpr int kMinRenderDistance = 4, kMaxRenderDistance = 12;

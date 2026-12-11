@@ -137,7 +137,9 @@ void Swapchain::create(VkExtent2D desiredExtent, VkSwapchainKHR oldSwapchain) {
     depthInfo.arrayLayers = 1;
     depthInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     depthInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;  // sampled underwater
+    // Sampled underwater; copied for the water's reflections and refraction (Renderer, high water quality).
+    depthInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     depthInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VmaAllocationCreateInfo allocInfo{};

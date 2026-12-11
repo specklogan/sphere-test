@@ -12,11 +12,12 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cameraPos;   // xyz = camera position relative to the planet centre
 
     // Water. waves[2i] = (dir.xyz, k), waves[2i+1] = (amplitude, -, phase at camera, chop).
-    vec4 waves[24];
+    vec4 waves[32];
     vec4 waterParams;  // x = time, y = camera underwater, z = camera depth below surface, w = total amplitude
     vec4 waterBasisU;  // xyz = d(lattice u)/d(position), w = camera u mod UV_PERIOD
     vec4 waterBasisV;  // xyz = d(lattice v)/d(position), w = camera v mod UV_PERIOD
     vec4 waterExtra;   // x = sea-level radius, y = 1 if the camera's water is open to the sky (0: a cave pool)
+    vec4 waterWind;    // xy = wind direction (lattice u, v, unit), z = storminess 0..1, w = rain on the sea 0..1
 
     // Lighting: shadows, atmosphere, clouds (FrameUniforms in src/Renderer.h).
     mat4 cascadeVP[4];   // camera-relative position -> shadow map clip space, per cascade
@@ -76,6 +77,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 lightning;        // xyz = camera-relative position of the latest flash, w = flash intensity there (0: none)
     vec4 lightningAmbient; // rgb = flash light on the scene at the camera (sky-lit surfaces), w = unused
     vec4 bolts[192];       // per bolt segment: (a.xyz camera-relative, half width), (b.xyz, brightness)
+
+    // Sea spray (spray.vert).
+    vec4 sprayParams;      // x = whitecap puffs drawn, y = shore puffs drawn, z = spindrift streaks drawn, w = unused
 } frame;
 
 // Lighting resources, filled by compute passes (see Renderer::recordCommands).
@@ -103,8 +107,15 @@ layout(set = 0, binding = 21) uniform sampler2D cloudHistPrev;    // last frame'
 layout(set = 0, binding = 22) uniform sampler2D cloudHistPrevDist;  // ... x = cloud distance, y = scene view depth
 layout(set = 0, binding = 23) uniform sampler2D precipOcclusion;    // top-down depth of roofs and ground (precipVP)
 layout(set = 0, binding = 24) uniform samplerCube weatherCube2;   // planet frame: cirrus, fog, wind, lightning potential
+// Ocean detail waves (ocean_detail.comp) over a tile of OCEAN_TILE blocks of lattice (u, v): rg = slope (per block,
+// lattice u and v), b = height, a = slope variance of the waves too fine for that mip. And the foam they leave.
+layout(set = 0, binding = 25) uniform sampler2D oceanDetailTex;
+layout(set = 0, binding = 26) uniform sampler2D oceanFoamTex;
+const int OCEAN_DETAIL_SIZE = 256;   // Renderer::kOceanDetailSize
+const float OCEAN_TILE = 64.0;       // blocks; UV_PERIOD / OCEAN_TILE must be a whole number
+const int OCEAN_DETAIL_WAVES = 64;
 
-const int WAVE_COUNT = 12;
+const int WAVE_COUNT = 16;  // water::kWaveCount: 4 swells, then two wind-sea slots of 6
 const float UV_PERIOD = 1024.0;  // water::kUvPeriod
 const float TAU = 6.28318530718;
 const float WATER_IOR = 1.333;
@@ -125,6 +136,7 @@ struct WaveSample {
     vec3 slope;    // tangential gradient of the height
     vec3 shift;    // Gerstner horizontal displacement
     float pinch;   // 0 = flat, ~1 = crest about to break (1 - Jacobian)
+    float variance;  // slope variance of the waves faded out (too short to resolve): roughness for the lighting
 };
 
 // Sums the waves at camera-relative position rel, where up is the planet normal.
@@ -132,12 +144,15 @@ struct WaveSample {
 // warp (radians) bends the wave fronts: each wave gets its own mix of the two components, which breaks up
 // the regular interference pattern at a distance. Zero reproduces the CPU and vertex-shader surface.
 WaveSample sampleWaves(vec3 rel, vec3 up, float minWavelength, vec2 warp) {
-    WaveSample s = WaveSample(0.0, vec3(0.0), vec3(0.0), 0.0);
+    WaveSample s = WaveSample(0.0, vec3(0.0), vec3(0.0), 0.0, 0.0);
     for (int i = 0; i < WAVE_COUNT; ++i) {
         vec4 a = frame.waves[2 * i];
         vec4 b = frame.waves[2 * i + 1];
         float k = a.w;
+        if (b.x <= 0.0) continue;
         float fade = waveLodFade(TAU / k, minWavelength);
+        float ka = b.x * k;
+        s.variance += 0.5 * ka * ka * (1.0 - fade);
         if (fade <= 0.0) continue;
         vec3 dirT = a.xyz - up * dot(a.xyz, up);
         float fi = float(i);
@@ -156,24 +171,23 @@ WaveSample sampleWaves(vec3 rel, vec3 up, float minWavelength) {
     return sampleWaves(rel, up, minWavelength, vec2(0.0));
 }
 
-// Second and third harmonics of the shorter waves: fine ripples for normals only. Integer multiples of
-// the phase keep them anchored to the world just like the base waves.
-vec3 rippleSlope(vec3 rel, vec3 up, float minWavelength) {
-    vec3 slope = vec3(0.0);
-    for (int i = 5; i < WAVE_COUNT; ++i) {
-        vec4 a = frame.waves[2 * i];
-        vec4 b = frame.waves[2 * i + 1];
-        vec3 dirT = a.xyz - up * dot(a.xyz, up);
-        float theta = a.w * dot(a.xyz, rel) + b.z;
-        for (int h = 2; h <= 3; ++h) {
-            float k = a.w * float(h);
-            float fade = waveLodFade(TAU / k, minWavelength);
-            if (fade <= 0.0) continue;
-            float amp = b.x * 0.35 / float(h) * fade;
-            slope += dirT * (amp * k * cos(theta * float(h) + float(i * h)));
-        }
+// Ocean detail waves at world-anchored uv (waterUV). Two samples of the tile: one as it is, one smaller (2.5x) and
+// turned by the integer rotation (3, 4) / 5, so the repeat never lines up and stays seamless where waterUV wraps.
+// xy = slope per block (lattice u, v), z = height (blocks), w = slope variance of the waves too fine to see here.
+// twoScales = false: only the first sample (lower water quality).
+vec4 oceanDetail(vec2 uv, bool twoScales) {
+    vec4 a = texture(oceanDetailTex, uv / OCEAN_TILE);
+    vec4 r = vec4(a.xy * 0.85, a.z * 0.85, a.w * 0.72);
+    if (twoScales) {
+        // Texture coordinates (3u - 4v, 4u + 3v) / 128: the tile at 64 / 2.5 = 25.6 blocks.
+        vec2 tb = vec2(3.0 * uv.x - 4.0 * uv.y, 4.0 * uv.x + 3.0 * uv.y) / 128.0;
+        vec4 b = texture(oceanDetailTex, tb);
+        // Chain rule back to (u, v): d(tb * 64)/d(uv) = M / 2, so slope_uv = (M / 2)^T * slope.
+        vec2 sb = vec2(3.0 * b.x + 4.0 * b.y, -4.0 * b.x + 3.0 * b.y) * 0.5;
+        const float wB = 0.4;  // the same steepness as the first sample
+        r += vec4(sb * wB, b.z * wB / 2.5, b.w * 6.25 * wB * wB);
     }
-    return slope;
+    return r;
 }
 
 // World-anchored 2D coordinates (lattice blocks, wrapped every UV_PERIOD) of a camera-relative position.

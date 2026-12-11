@@ -378,6 +378,8 @@ void App::enterWorld(std::unique_ptr<World> world) {
     lightning_ = std::make_unique<Lightning>(world_->info.seed);
     fogBaseValid_ = false;
     weatherTime_ = time_;
+    sea_ = water::Sea();
+    seaTime_ = time_;
     autosaveTimer_ = 0.0;
     gui_.setWorldSaved(world_->saved());
 }
@@ -397,6 +399,8 @@ void App::setupTitleScene() {
     spinAngle_ = 0.0;
     sky_ = SkyBodies(initialMoonPhase(), orbitAngle_);
     weatherTime_ = time_;
+    sea_ = water::Sea();
+    seaTime_ = time_;
     const glm::dvec3 dir = findTitleSpot();
     world_->spawnDir = dir;
     player().spawn(dir);
@@ -524,6 +528,8 @@ bool App::performLoad(PendingLoad& load) {
     }
     if (afterLoading_ == Mode::Title) setupTitleScene();
     weatherTime_ = time_;
+    sea_ = water::Sea();
+    seaTime_ = time_;
     return true;
 }
 
@@ -1120,11 +1126,37 @@ void App::render() {
     // Underwater the aerial perspective is off: the underwater pass fogs everything by its distance through water.
     double depthBelowSurface = 0.0;
     bool caveWater = false;
-    const bool underwater = water::pointUnderwater(terrain(), cam, time_, &depthBelowSurface, &caveWater);
-    water::WaterUniforms waterUniforms = water::makeUniforms(cam, time_);
+    {
+        // The sea follows the wind at the camera: its direction, and how stormy the weather says it is (at least as
+        // rough as the wind speed alone makes it).
+        const double seaDt = time_ - seaTime_;
+        seaTime_ = time_;
+        const glm::dvec3 seaWind = weatherSystems_->windAt(glm::normalize(cam));
+        const double rough = std::max<double>(weather_.local2().y, glm::length(seaWind) / 30.0);
+        sea_.update(seaDt, cam, seaWind, rough);
+        // Debug: WORLDTHING_SEA_DEBUG prints the sea state every few seconds.
+        static const bool seaDebug = std::getenv("WORLDTHING_SEA_DEBUG") != nullptr;
+        if (seaDebug && std::fmod(time_, 4.0) < std::fmod(time_ - seaDt, 4.0))
+            std::printf("[sea] storminess %.2f (weather %.2f, wind %.1f b/s)\n", sea_.wind01(), weather_.local2().y,
+                        glm::length(seaWind));
+    }
+    const bool underwater = water::pointUnderwater(sea_, terrain(), cam, time_, &depthBelowSurface, &caveWater);
+    water::WaterUniforms waterUniforms = water::makeUniforms(sea_, cam, time_);
     waterUniforms.params.y = underwater ? 1.0f : 0.0f;
     waterUniforms.params.z = underwater ? static_cast<float>(depthBelowSurface) : 0.0f;
     waterUniforms.extra.y = underwater && caveWater ? 0.0f : 1.0f;
+    {
+        // Debug: WORLDTHING_WATER=low|medium|high overrides the Video Settings' water quality (benchmarks).
+        static const int waterOverride = [] {
+            const char* e = std::getenv("WORLDTHING_WATER");
+            if (!e) return -1;
+            const std::string q = e;
+            return q == "low" ? 0 : q == "medium" ? 1 : 2;
+        }();
+        const int quality = waterOverride >= 0 ? waterOverride : std::clamp(settings_.video.water, 0, 2);
+        renderer_.setWaterQuality(quality);
+        waterUniforms.extra.z = static_cast<float>(quality);
+    }
 
     // Clouds ride the zonal wind bands (WeatherSystems); on top of that the whole cell field turns slowly about a
     // fixed axis, so the cells keep changing shape as they go.
@@ -1298,6 +1330,7 @@ void App::render() {
     const float rainBase = Weather::rainCloudBase(local.w, local.y);
     local.y *= 1.0f - smoothstep(rainBase - 60.0f, rainBase, altitude);
     uniforms.weatherLocal.y = local.y;
+    uniforms.water.wind.w = std::clamp(local.y * (1.0f - local.z), 0.0f, 1.0f);  // rain (not snow) on the sea
     // Wind at the camera: the bands and storms, at least as strong as the weather's storminess says, gusting.
     const glm::vec4 local2 = weather_.local2();
     glm::dvec3 surfaceWind = weatherSystems_->windAt(glm::normalize(cam));
@@ -1331,12 +1364,24 @@ void App::render() {
 
     // Particle counts for the local rate, and the top-down occlusion map (roofs, caves).
     const bool precipitating = !underwater && local.y > 0.003f;
+    // Sea spray (spray.vert): near the sea surface only. Whitecap spray and spindrift grow with the sea state; shore
+    // spray needs the occlusion map (the ground's height), which is then kept even when nothing falls.
+    {
+        const float particleShare = settings_.video.particles == 0 ? 0.35f : 1.0f;
+        const float near = underwater ? 0.0f : (1.0f - smoothstep(120.0f, 250.0f, altitude)) * particleShare;
+        const float storm = waterUniforms.wind.z;
+        uniforms.sprayParams = glm::vec4(std::ceil(Renderer::kSprayWhitecap * smoothstep(0.12f, 0.6f, storm) * near),
+                                         altitude < 150.0f ? std::ceil(Renderer::kSprayShore * near) : 0.0f,
+                                         std::ceil(Renderer::kSprayDrift * smoothstep(0.5f, 0.85f, storm) * near), 0.0f);
+    }
     bool renderPrecipOcclusion = false;
     precipCasters_.clear();
-    if (precipitating) {
-        const float share = std::clamp(local.y * 1.5f + 0.1f, 0.0f, 1.0f) * (settings_.video.particles == 0 ? 0.35f : 1.0f);
-        uniforms.precipParams = glm::vec4(std::ceil(Renderer::kPrecipInner * share), std::ceil(Renderer::kPrecipOuter * share),
-                                          local.y, std::ceil(Renderer::kPrecipSplashes * share));
+    if (precipitating || uniforms.sprayParams.y > 0.0f) {
+        if (precipitating) {
+            const float share = std::clamp(local.y * 1.5f + 0.1f, 0.0f, 1.0f) * (settings_.video.particles == 0 ? 0.35f : 1.0f);
+            uniforms.precipParams = glm::vec4(std::ceil(Renderer::kPrecipInner * share), std::ceil(Renderer::kPrecipOuter * share),
+                                              local.y, std::ceil(Renderer::kPrecipSplashes * share));
+        }
         // The box anchor: the camera's lattice (u, v) (the water uniforms' wrapped values) and altitude.
         uniforms.precipBox = glm::vec4(std::fmod(waterUniforms.basisU.w, 64.0f), std::fmod(waterUniforms.basisV.w, 64.0f),
                                        altitude, 1.0f);

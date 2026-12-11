@@ -156,6 +156,8 @@ private:
     } precipOcclusion_;
     std::vector<TerrainHandle> precipCasters_;
     double weatherTime_ = 0.0;  // time_ at the last weather update
+    water::Sea sea_;            // the wave set, following the wind (Water.h)
+    double seaTime_ = 0.0;      // time_ at the last sea update
     std::unique_ptr<WeatherSystems> weatherSystems_;  // wind bands and storms (per world: seeded by it)
     std::unique_ptr<Lightning> lightning_;
     glm::dvec2 precipDrift_{0.0};  // the wind's drift of the rain and snow, lattice blocks (mod 64)

@@ -158,8 +158,10 @@ Renderer::~Renderer() {
     destroyShadowMap();
     for (Image* image : {&transmittance_, &multiScatter_, &irradiance_, &skyView_, &skyViewMoon_, &apScatter_,
                          &apTransmit_, &coverage_, &detail_, &climate_, &weather_, &weather2_, &precipOcclusion_,
-                         &blockTextures_})
+                         &blockTextures_, &oceanDetail_, &oceanFoam_})
         destroyImage(*image);
+    for (VkImageView v : oceanMipViews_)
+        if (v) vkDestroyImageView(ctx_.device, v, nullptr);
 
     destroyPipelines();
     savePipelineCache();
@@ -386,6 +388,21 @@ void Renderer::createLightingImages() {
                              .format = VK_FORMAT_R8G8B8A8_UNORM,
                              .extent = {kWeatherSize, kWeatherSize, 1},
                              .layers = 6});
+    // Ocean detail waves (every mip is a storage target) and the foam they leave.
+    oceanDetail_ = createImage({.extent = {kOceanDetailSize, kOceanDetailSize, 1}, .mips = kOceanDetailMips});
+    for (uint32_t m = 0; m < kOceanDetailMips; ++m) {
+        VkImageViewCreateInfo view{};
+        view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view.image = oceanDetail_.handle;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(ctx_.device, &view, nullptr, &oceanMipViews_[m]));
+    }
+    oceanFoam_ = createImage({.format = VK_FORMAT_R32_SFLOAT,  // a core storage format (R16 is optional)
+                              .extent = {kOceanDetailSize, kOceanDetailSize, 1},
+                              .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT});
     detail_ = createImage({.type = VK_IMAGE_TYPE_3D,
                            .viewType = VK_IMAGE_VIEW_TYPE_3D,
                            .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -489,8 +506,8 @@ void Renderer::destroyPipelines() {
                          skyPipeline_, shadowPipeline_, compositePipeline_, tonemapPipeline_, uiPipeline_,
                          compute_.transmittance, compute_.multiScatter, compute_.irradiance, compute_.coverage,
                          compute_.detail, compute_.skyView, compute_.aerial, compute_.clouds, compute_.bloom,
-                         compute_.taa, compute_.shafts, compute_.weather, compute_.cloudsReconstruct, precipPipeline_,
-                         hazePipeline_, boltPipeline_})
+                         compute_.taa, compute_.shafts, compute_.weather, compute_.cloudsReconstruct, compute_.ocean,
+                         precipPipeline_, hazePipeline_, boltPipeline_, sprayPipeline_})
         vkDestroyPipeline(ctx_.device, p, nullptr);
     for (VkPipelineLayout l : {cullLayout_, hizLayout_, terrainShadowLayout_, pipelineLayout_, computeLayout_,
                                shadowLayout_})
@@ -673,7 +690,15 @@ void Renderer::createScreenImages() {
     const VkExtent2D e = swapchain_.extent;
     hdr_ = createImage({.format = hdrFormat_,
                         .extent = {e.width, e.height, 1},
-                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+    sceneColorCopy_ = createImage({.format = hdrFormat_,
+                                   .extent = {e.width, e.height, 1},
+                                   .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+    sceneDepthCopy_ = createImage({.format = Swapchain::depthFormat,
+                                   .extent = {e.width, e.height, 1},
+                                   .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                   .aspect = VK_IMAGE_ASPECT_DEPTH_BIT});
     if (msaaSamples_ != VK_SAMPLE_COUNT_1_BIT) {
         // Kept between the two halves of the main pass (occlusion culling builds its depth pyramid in between),
         // then resolved. Transient when there is only one half.
@@ -779,6 +804,8 @@ void Renderer::destroyScreenImages() {
     destroyImage(hdr_);
     destroyImage(msaaColor_);
     for (Image& depth : msaaDepth_) destroyImage(depth);
+    destroyImage(sceneColorCopy_);
+    destroyImage(sceneDepthCopy_);
     destroyImage(cloudColor_);
     destroyImage(cloudDepth_);
     for (Image& h : taaHistory_) destroyImage(h);
@@ -796,7 +823,7 @@ void Renderer::destroyScreenImages() {
 
 void Renderer::createDescriptors() {
     constexpr VkShaderStageFlags kAll = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-    constexpr uint32_t kSet0Bindings = 25, kSet1Bindings = 3, kSet2Bindings = 27;
+    constexpr uint32_t kSet0Bindings = 29, kSet1Bindings = 3, kSet2Bindings = 34;
     static_assert(11 + kBloomMips <= 17, "bloom mips overlap the TAA storage bindings");
 
     auto makeLayout = [&](uint32_t count, VkDescriptorType type0, VkDescriptorType rest, VkShaderStageFlags stages) {
@@ -882,6 +909,8 @@ void Renderer::createDescriptors() {
         {18, linearClampSampler_, weather_.view, VK_IMAGE_LAYOUT_GENERAL},
         {23, nearestSampler_, precipOcclusion_.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL},
         {24, linearClampSampler_, weather2_.view, VK_IMAGE_LAYOUT_GENERAL},
+        {25, linearRepeatSampler_, oceanDetail_.view, VK_IMAGE_LAYOUT_GENERAL},
+        {26, linearRepeatSampler_, oceanFoam_.view, VK_IMAGE_LAYOUT_GENERAL},
     };
     for (Frame& f : frames_) {
         VkDescriptorBufferInfo bufferInfo{f.uniforms.handle, 0, sizeof(FrameUniforms)};
@@ -913,7 +942,9 @@ void Renderer::createDescriptors() {
         {0, transmittance_.storageView}, {1, multiScatter_.storageView}, {2, irradiance_.storageView},
         {3, skyView_.storageView},       {4, apScatter_.storageView},    {5, apTransmit_.storageView},
         {6, coverage_.storageView},      {7, detail_.storageView},       {10, skyViewMoon_.storageView},
-        {21, weather_.storageView},      {26, weather2_.storageView}};
+        {21, weather_.storageView},      {26, weather2_.storageView},    {27, oceanMipViews_[0]},
+        {28, oceanMipViews_[1]},         {29, oceanMipViews_[2]},        {30, oceanMipViews_[3]},
+        {31, oceanMipViews_[4]},         {32, oceanMipViews_[5]},        {33, oceanFoam_.storageView}};
     std::vector<VkDescriptorImageInfo> infos;
     infos.reserve(std::size(storage));
     std::vector<VkWriteDescriptorSet> writes;
@@ -950,6 +981,10 @@ void Renderer::writeScreenDescriptors() {
     for (uint32_t f = 0; f < kFramesInFlight; ++f) {
         // Clouds: this slot's reconstruction (composite), the quarter marched this frame, the other slot's history.
         add(frames_[f].descriptorSet, 10, kSampled, {linearClampSampler_, cloudHist_[f].view, VK_IMAGE_LAYOUT_GENERAL});
+        add(frames_[f].descriptorSet, 27, kSampled,
+            {linearClampSampler_, sceneColorCopy_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        add(frames_[f].descriptorSet, 28, kSampled,
+            {nearestSampler_, sceneDepthCopy_.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL});
         add(frames_[f].descriptorSet, 11, kSampled, {nearestSampler_, cloudHistDist_[f].view, VK_IMAGE_LAYOUT_GENERAL});
         add(frames_[f].descriptorSet, 19, kSampled, {nearestSampler_, cloudColor_.view, VK_IMAGE_LAYOUT_GENERAL});
         add(frames_[f].descriptorSet, 20, kSampled, {nearestSampler_, cloudDepth_.view, VK_IMAGE_LAYOUT_GENERAL});
@@ -1130,6 +1165,12 @@ void Renderer::createPipelines() {
                                     .colorFormat = postFormat,
                                     .cull = VK_CULL_MODE_NONE,
                                     .blend = Blend::Premultiplied});
+    sprayPipeline_ = makePipeline({.vert = "spray.vert.spv",
+                                   .frag = "spray.frag.spv",
+                                   .vertexInput = false,
+                                   .colorFormat = postFormat,
+                                   .cull = VK_CULL_MODE_NONE,
+                                   .blend = Blend::Premultiplied});
     hazePipeline_ = makePipeline({.vert = "fullscreen.vert.spv",
                                   .frag = "rain_haze.frag.spv",
                                   .vertexInput = false,
@@ -1155,6 +1196,7 @@ void Renderer::createPipelines() {
     compute_.taa = makeComputePipeline("taa.comp.spv");
     compute_.shafts = makeComputePipeline("underwater_shafts.comp.spv");
     compute_.weather = makeComputePipeline("weather.comp.spv");
+    compute_.ocean = makeComputePipeline("ocean_detail.comp.spv");
     compute_.cloudsReconstruct = makeComputePipeline("clouds_reconstruct.comp.spv");
 }
 
@@ -1665,6 +1707,10 @@ bool Renderer::drawFrame(const FrameUniforms& frameUniforms, const FrameDrawList
     }
 
     FrameUniforms uniforms = frameUniforms;
+    // Water quality, and whether the water gets the scene copies (screen-space reflections, refraction) this frame.
+    uniforms.water.extra.z = static_cast<float>(waterQuality_);
+    uniforms.water.extra.w = waterQuality_ >= 2 && msaaSamples_ == VK_SAMPLE_COUNT_1_BIT &&
+                                     uniforms.water.params.y < 0.5f && !draws.water.empty() ? 1.0f : 0.0f;
     // The cloud history is only good if last frame marched the clouds (not underwater, not switched off).
     const bool cloudsThisFrame = uniforms.cloudParams.w > 0.5f && uniforms.water.params.y < 0.5f;
     if (!cloudsRanLast_) uniforms.prevCamDelta.w = 0.0f;
@@ -1783,9 +1829,22 @@ bool Renderer::drawFrame(const FrameUniforms& frameUniforms, const FrameDrawList
 void Renderer::recordStaticGeneration(VkCommandBuffer cmd, VkDescriptorSet set) {
     constexpr auto kColor = VK_IMAGE_ASPECT_COLOR_BIT;
     for (Image* image : {&transmittance_, &multiScatter_, &irradiance_, &skyView_, &skyViewMoon_, &apScatter_,
-                         &apTransmit_, &detail_, &weather_, &weather2_})
+                         &apTransmit_, &detail_, &weather_, &weather2_, &oceanDetail_})
         imageBarrier(cmd, image->handle, kColor, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    // The foam accumulates from frame to frame: it starts clear.
+    imageBarrier(cmd, oceanFoam_.handle, kColor, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    {
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange all{kColor, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, oceanFoam_.handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+    }
+    imageBarrier(cmd, oceanFoam_.handle, kColor, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
     imageBarrier(cmd, coverage_.handle, kColor, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, {0, 1});
     for (Image* depth : {&shadowMap_, &precipOcclusion_})
@@ -1979,6 +2038,16 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_.aerial);
     vkCmdDispatch(cmd, groups(kApSize.width, 8), groups(kApSize.height, 8), 1);
+    // Ocean detail waves (every water quality), and the foam they leave (medium and up).
+    {
+        const double t = uniforms.water.params.x;
+        const double dt = oceanTime_ < 0.0 || t < oceanTime_ ? 0.0 : std::min(t - oceanTime_, 0.5);
+        oceanTime_ = t;
+        struct { float dt; int32_t foamOn, pad0, pad1; } push{static_cast<float>(dt), waterQuality_ >= 1 ? 1 : 0, 0, 0};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_.ocean);
+        vkCmdPushConstants(cmd, computeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, groups(kOceanDetailSize, 8), groups(kOceanDetailSize, 8), kOceanDetailMips);
+    }
     // Weather: recomputed every few frames (weatherParams.w), then the camera's reading for the CPU.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_.weather);
     if (uniforms.weatherParams.w > 0.5f) {
@@ -2116,6 +2185,54 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipeline_);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     writeTimestamp(cmd, 4);
+    if (uniforms.water.extra.w > 0.5f) {
+        // Split the pass: copy the scene so far (opaque + sky) for the water to sample, then go on drawing.
+        vkCmdEndRendering(cmd);
+        constexpr auto kColor = VK_IMAGE_ASPECT_COLOR_BIT, kDepth = VK_IMAGE_ASPECT_DEPTH_BIT;
+        imageBarrier(cmd, hdr_.handle, kColor, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        imageBarrier(cmd, depthImage, kDepth, kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        // The copies were last read by an earlier frame's water.
+        imageBarrier(cmd, sceneColorCopy_.handle, kColor, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        imageBarrier(cmd, sceneDepthCopy_.handle, kDepth, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy region{};
+        region.srcSubresource = {kColor, 0, 0, 1};
+        region.dstSubresource = {kColor, 0, 0, 1};
+        region.extent = {extent.width, extent.height, 1};
+        vkCmdCopyImage(cmd, hdr_.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sceneColorCopy_.handle,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = kDepth;
+        vkCmdCopyImage(cmd, depthImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sceneDepthCopy_.handle,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        imageBarrier(cmd, hdr_.handle, kColor, VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        imageBarrier(cmd, depthImage, kDepth, VK_PIPELINE_STAGE_2_COPY_BIT, 0, kDepthStages,
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        imageBarrier(cmd, sceneColorCopy_.handle, kColor, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        imageBarrier(cmd, sceneDepthCopy_.handle, kDepth, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+        VkRenderingAttachmentInfo waterColor = colorAttachment, waterDepth = depthAttachment;
+        waterColor.loadOp = waterDepth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkRenderingInfo waterPass = rendering;
+        waterPass.pColorAttachments = &waterColor;
+        waterPass.pDepthAttachment = &waterDepth;
+        vkCmdBeginRendering(cmd, &waterPass);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+    }
     if (!draws.water.empty()) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline_);
         const uint32_t draws0 = timings_.opaqueDraws;
@@ -2190,7 +2307,8 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     // Without TAA, rain, snow, fog and lightning bolts draw straight into hdr_ here.
     const bool precip = !underwater && (uniforms.precipParams.x + uniforms.precipParams.y > 0.0f ||
                                         uniforms.weatherLocal.y > 0.003f || uniforms.weatherLocal2.x > 0.01f ||
-                                        uniforms.weatherExtra.w > 0.5f);
+                                        uniforms.weatherExtra.w > 0.5f ||
+                                        uniforms.sprayParams.x + uniforms.sprayParams.y + uniforms.sprayParams.z > 0.0f);
     if (precip && !taaEnabled_) recordPrecipitation(cmd, uniforms, rendering, hdr_.view);
     writeTimestamp(cmd, 7);
 
@@ -2363,6 +2481,16 @@ void Renderer::recordPrecipitation(VkCommandBuffer cmd, const FrameUniforms& uni
         if (inner > 0) vkCmdDraw(cmd, 6, std::min(inner, kPrecipInner), 0, 0);
         if (outer > 0) vkCmdDraw(cmd, 6, std::min(outer, kPrecipOuter), 0, kPrecipInner);
         if (splashes > 0) vkCmdDraw(cmd, 6, std::min(splashes, kPrecipSplashes), 0, kPrecipInner + kPrecipOuter);
+    }
+    // Sea spray: one draw over the three kinds' instance ranges (the vertex shader hides the unused slots).
+    const uint32_t whitecaps = std::min(static_cast<uint32_t>(uniforms.sprayParams.x), kSprayWhitecap);
+    const uint32_t shores = std::min(static_cast<uint32_t>(uniforms.sprayParams.y), kSprayShore);
+    const uint32_t drifts = std::min(static_cast<uint32_t>(uniforms.sprayParams.z), kSprayDrift);
+    if (whitecaps + shores + drifts > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sprayPipeline_);
+        if (whitecaps > 0) vkCmdDraw(cmd, 6, whitecaps, 0, 0);
+        if (shores > 0) vkCmdDraw(cmd, 6, shores, 0, kSprayWhitecap);
+        if (drifts > 0) vkCmdDraw(cmd, 6, drifts, 0, kSprayWhitecap + kSprayShore);
     }
     vkCmdEndRendering(cmd);
 }

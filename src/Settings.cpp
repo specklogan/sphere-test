@@ -38,21 +38,22 @@ VideoSettings applyPreset(VideoSettings v, GraphicsPreset p) {
     switch (p) {
         case GraphicsPreset::Low:
             v.renderDistance = 5, v.shadows = 0, v.shadowDistance = 750, v.clouds = 1;
-            v.antiAliasing = AntiAliasing::Off, v.bloom = false, v.particles = 0;
+            v.antiAliasing = AntiAliasing::Off, v.bloom = false, v.particles = 0, v.water = 0;
             break;
         case GraphicsPreset::Medium:
             v.renderDistance = 6, v.shadows = 1, v.shadowDistance = 1000, v.clouds = 1;
-            v.antiAliasing = AntiAliasing::Taa, v.bloom = true, v.particles = 1;
+            v.antiAliasing = AntiAliasing::Taa, v.bloom = true, v.particles = 1, v.water = 1;
             break;
         case GraphicsPreset::High: {
             const VideoSettings d;
             v.renderDistance = d.renderDistance, v.shadows = d.shadows, v.shadowDistance = d.shadowDistance;
             v.clouds = d.clouds, v.antiAliasing = d.antiAliasing, v.bloom = d.bloom, v.particles = d.particles;
+            v.water = d.water;
             break;
         }
         case GraphicsPreset::Ultra:
             v.renderDistance = 10, v.shadows = 3, v.shadowDistance = 2000, v.clouds = 2;
-            v.antiAliasing = AntiAliasing::Taa, v.bloom = true, v.particles = 1;
+            v.antiAliasing = AntiAliasing::Taa, v.bloom = true, v.particles = 1, v.water = 2;
             break;
         default: break;
     }
@@ -84,6 +85,7 @@ bool loadVideo(VideoSettings& v, const std::string& key, const std::string& valu
     else if (key == "antiAliasing") v.antiAliasing = static_cast<AntiAliasing>(clampedInt(value, 0, 3));
     else if (key == "bloom") v.bloom = value != "0";
     else if (key == "particles") v.particles = clampedInt(value, 0, 1);
+    else if (key == "water") v.water = clampedInt(value, 0, 2);
     else return false;
     return true;
 }
@@ -142,7 +144,8 @@ void save(const Settings& s) {
         << "clouds=" << v.clouds << "\n"
         << "antiAliasing=" << static_cast<int>(v.antiAliasing) << "\n"
         << "bloom=" << (v.bloom ? 1 : 0) << "\n"
-        << "particles=" << v.particles << "\n";
+        << "particles=" << v.particles << "\n"
+        << "water=" << v.water << "\n";
 }
 
 }  // namespace settings

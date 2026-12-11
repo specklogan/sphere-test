@@ -94,6 +94,9 @@ struct FrameUniforms {
     glm::vec4 lightning;
     glm::vec4 lightningAmbient;
     glm::vec4 bolts[2 * kMaxBoltSegments];
+
+    // Sea spray (spray.vert).
+    glm::vec4 sprayParams;  // x = whitecap puffs drawn, y = shore puffs drawn, z = spindrift streaks drawn
 };
 static_assert(sizeof(water::WaterUniforms) % 16 == 0);
 static_assert(offsetof(FrameUniforms, cascadeVP) % 16 == 0);
@@ -167,6 +170,8 @@ public:
     // Rain and snow particles (precip.vert): the inner, denser box and the outer one.
     static constexpr uint32_t kPrecipInner = 10000, kPrecipOuter = 14000, kPrecipSplashes = 2000;
     static constexpr uint32_t kPrecipOcclusionSize = 512;  // texels of the top-down occlusion map
+    // Sea spray (spray.vert): whitecap puffs, shore puffs, spindrift streaks.
+    static constexpr uint32_t kSprayWhitecap = 1500, kSprayShore = 800, kSprayDrift = 400;
 
     Renderer(VulkanContext& ctx, Swapchain& swapchain);
     ~Renderer();
@@ -201,6 +206,9 @@ public:
     // frames, and only on a change (they do nothing when the value is already in effect).
     void setAntiAliasing(AntiAliasing mode);  // rebuilds the pipelines and the screen-sized images
     void setShadowMapSize(uint32_t size);     // texels per cascade edge; recreates the shadow map
+    // Water quality (Video Settings): 0 = low (detail waves), 1 = medium (+ lasting foam, slicks), 2 = high (+ a second
+    // detail scale, screen-space reflections and refraction). Takes effect from the next frame.
+    void setWaterQuality(int quality) { waterQuality_ = quality; }
     uint32_t shadowMapSize() const { return shadowMapSize_; }
     // Weather: the static climate cubemap (Weather::buildClimateCube, uploaded once), and the weather at the
     // camera read back from the GPU (w < 0 until the first reading arrives).
@@ -442,11 +450,12 @@ private:
 
     struct ComputePipelines {
         VkPipeline transmittance, multiScatter, irradiance, coverage, detail, skyView, aerial, clouds, bloom, taa, shafts, weather,
-            cloudsReconstruct;
+            cloudsReconstruct, ocean;
     } compute_{};
     VkPipeline precipPipeline_ = VK_NULL_HANDLE;  // rain and snow particles (after TAA)
     VkPipeline hazePipeline_ = VK_NULL_HANDLE;    // rain, snow and fog haze (fullscreen)
     VkPipeline boltPipeline_ = VK_NULL_HANDLE;    // lightning bolts (after TAA, additive)
+    VkPipeline sprayPipeline_ = VK_NULL_HANDLE;   // sea spray (after TAA, with the precipitation)
     Image precipOcclusion_;  // top-down depth (D32) of what rain and snow land on (precipVP)
     void recordPrecipOcclusion(VkCommandBuffer cmd, const FrameUniforms& uniforms, VkDescriptorSet set);
     void recordPrecipitation(VkCommandBuffer cmd, const FrameUniforms& uniforms, VkRenderingInfo rendering,
@@ -457,6 +466,13 @@ private:
     VkFormat hdrFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;
     Image transmittance_, multiScatter_, irradiance_, skyView_, skyViewMoon_, apScatter_, apTransmit_;
     Image coverage_, detail_;
+    // Ocean detail (ocean_detail.comp): a tiling field of small waves, every mip written analytically, and the foam
+    // it leaves (updated in place each frame).
+    static constexpr uint32_t kOceanDetailSize = 256, kOceanDetailMips = 6;
+    Image oceanDetail_, oceanFoam_;
+    std::array<VkImageView, kOceanDetailMips> oceanMipViews_{};
+    double oceanTime_ = -1.0;  // water time at the last update (foam decay)
+    int waterQuality_ = 2;
     Image climate_, weather_, weather2_;  // cubemaps: static climate (uploaded), weather (weather.comp, planet frame)
     WeatherProbe weatherProbe_{};
     bool weatherReady_ = false;   // the weather cube has been computed at least once
@@ -471,6 +487,9 @@ private:
     // pixels: light + transmittance, and cloud distance + scene depth); clouds_reconstruct.comp turns them and
     // the other slot's history into this slot's cloudHist_ / cloudHistDist_ (half res), which the composite reads.
     Image hdr_, cloudColor_, cloudDepth_;
+    // High water quality: the scene under the water (opaque + sky), copied before the water draws, for its screen-space
+    // reflections and refraction. Without MSAA only (its targets are transient between the pass halves).
+    Image sceneColorCopy_, sceneDepthCopy_;
     std::array<Image, kFramesInFlight> cloudHist_{}, cloudHistDist_{};
     VkExtent2D cloudNewExtent_{};
     // Bloom: half-res mip chain (bloom.comp), one storage view per mip. Fewer mips on tiny windows; unused

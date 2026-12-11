@@ -263,6 +263,7 @@ std::vector<Gui::Button> Gui::buttons() const {
         case Screen::VideoSettings: {
             static const char* const kShadowNames[] = {"Off", "Low", "Medium", "High"};
             static const char* const kCloudNames[] = {"Off", "Fast", "Fancy"};
+            static const char* const kWaterNames[] = {"Low", "Medium", "High"};
             const VideoSettings& v = video_;
             auto onOff = [](bool b) { return std::string(b ? "On" : "Off"); };
             const std::vector<std::pair<std::string, int>> controls = {
@@ -274,6 +275,7 @@ std::vector<Gui::Button> Gui::buttons() const {
                 {std::string("Anti-aliasing: ") + antiAliasingName(v.antiAliasing), kAntiAliasing},
                 {"Bloom: " + onOff(v.bloom), kBloom},
                 {std::string("Rain/Snow: ") + (v.particles == 0 ? "Fewer" : "All"), kParticles},
+                {std::string("Water: ") + kWaterNames[std::clamp(v.water, 0, 2)], kWater},
                 {"VSync: " + onOff(v.vsync), kVsync},
                 {std::string("Weather: ") + Weather::overrideName(static_cast<Weather::Override>(weather_)), kWeather},
             };
@@ -412,6 +414,12 @@ void Gui::click(int id, std::vector<Action>& out) {
         case kParticles: {
             VideoSettings v = video_;
             v.particles = v.particles == 0 ? 1 : 0;
+            emitVideo(v, out);
+            break;
+        }
+        case kWater: {
+            VideoSettings v = video_;
+            v.water = (v.water + 1) % 3;
             emitVideo(v, out);
             break;
         }
