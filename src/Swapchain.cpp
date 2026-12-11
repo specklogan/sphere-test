@@ -30,20 +30,24 @@ VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
     return formats.at(0);
 }
 
-// FIFO (vsync) unless WORLDTHING_PRESENT=mailbox|immediate asks for an uncapped mode the surface supports.
-// Uncapped modes are for profiling: they show the real frame cost instead of the display's refresh rate.
-VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
-    const char* env = std::getenv("WORLDTHING_PRESENT");
-    if (!env) return VK_PRESENT_MODE_FIFO_KHR;
-    VkPresentModeKHR wanted = VK_PRESENT_MODE_FIFO_KHR;
-    if (std::strcmp(env, "mailbox") == 0) wanted = VK_PRESENT_MODE_MAILBOX_KHR;
-    else if (std::strcmp(env, "immediate") == 0) wanted = VK_PRESENT_MODE_IMMEDIATE_KHR;
+// FIFO (vsync) when vsync is on, else mailbox (uncapped, no tearing) or immediate where mailbox is missing.
+// WORLDTHING_PRESENT=fifo|mailbox|immediate overrides the setting (profiling: the real frame cost instead of the
+// display's refresh rate).
+VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface, bool vsync) {
+    std::vector<VkPresentModeKHR> wanted;
+    if (const char* env = std::getenv("WORLDTHING_PRESENT")) {
+        if (std::strcmp(env, "mailbox") == 0) wanted = {VK_PRESENT_MODE_MAILBOX_KHR};
+        else if (std::strcmp(env, "immediate") == 0) wanted = {VK_PRESENT_MODE_IMMEDIATE_KHR};
+    } else if (!vsync) {
+        wanted = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+    }
     uint32_t count = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, nullptr);
     std::vector<VkPresentModeKHR> modes(count);
     vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, modes.data());
-    for (VkPresentModeKHR m : modes)
-        if (m == wanted) return m;
+    for (VkPresentModeKHR w : wanted)
+        for (VkPresentModeKHR m : modes)
+            if (m == w) return m;
     return VK_PRESENT_MODE_FIFO_KHR;  // always supported
 }
 
@@ -104,7 +108,7 @@ void Swapchain::create(VkExtent2D desiredExtent, VkSwapchainKHR oldSwapchain) {
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = compositeAlpha;
-    info.presentMode = choosePresentMode(ctx_.physicalDevice, ctx_.surface);
+    info.presentMode = choosePresentMode(ctx_.physicalDevice, ctx_.surface, vsync);
     info.clipped = VK_TRUE;
     info.oldSwapchain = oldSwapchain;
     VK_CHECK(vkCreateSwapchainKHR(ctx_.device, &info, nullptr, &handle));

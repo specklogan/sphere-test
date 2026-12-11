@@ -56,14 +56,26 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 prevCamDelta;     // xyz = camera now - camera last frame, w = cloud history valid
 
     // Weather (src/Weather.h, weather.comp).
-    vec4 weatherRow[3];    // planet-local -> weather-system frame, by rows
+    vec4 frontBands[3];    // (cos, sin) of each zonal band's eastward turn for the weather fronts (bandCoord's 5 bands)
     vec4 weatherParams;    // x = front evolution offset, y = sin(sun declination), z = override mode, w = 1 + face to recompute
     vec4 weatherLocal;     // at the camera, smoothed: x = coverage, y = precipitation, z = snow fraction, w = type
 
     // Precipitation (precip.vert, rain_haze.frag).
     mat4 precipVP;         // camera-relative -> roof/cave occlusion map clip space (top-down, orthographic)
     vec4 precipBox;        // xy = camera lattice (u, v) mod 64, z = camera altitude, w = occlusion map valid
-    vec4 precipParams;     // x = inner particles drawn, y = outer particles drawn, z = rate drawn for
+    vec4 precipParams;     // x = inner particles drawn, y = outer particles drawn, z = rate drawn for, w = splashes drawn
+
+    // Weather systems (src/WeatherSystems.h) and lightning (src/Lightning.h).
+    vec4 cloudBands[3];    // (cos, sin) of each zonal band's eastward turn for the cloud cells, two bands per vec4
+    vec4 bandEdges;        // sin(latitude) of the four band boundaries, south to north
+    vec4 cyclones[8];      // xyz = centre direction (planet frame), w = signed intensity (> 0: north, counter-clockwise)
+    vec4 cycloneShape[8];  // x = radius (radians), y = eye radius (radians, 0: none), z = 1 if tropical, w = spin (radians)
+    vec4 weatherLocal2;    // at the camera, smoothed: x = fog, y = wind 0..1, z = cloud overhead 0..1, w = cirrus
+    vec4 weatherExtra;     // x = blizzard 0..1, y = fog base altitude (above sea level), z = cyclone count, w = bolt segments
+    vec4 precipWind;       // xy = accumulated wind drift (lattice u, v, mod 64), zw = wind velocity (lattice blocks/s)
+    vec4 lightning;        // xyz = camera-relative position of the latest flash, w = flash intensity there (0: none)
+    vec4 lightningAmbient; // rgb = flash light on the scene at the camera (sky-lit surfaces), w = unused
+    vec4 bolts[192];       // per bolt segment: (a.xyz camera-relative, half width), (b.xyz, brightness)
 } frame;
 
 // Lighting resources, filled by compute passes (see Renderer::recordCommands).
@@ -90,11 +102,13 @@ layout(set = 0, binding = 20) uniform sampler2D cloudNewDist;     // ... x = mea
 layout(set = 0, binding = 21) uniform sampler2D cloudHistPrev;    // last frame's reconstructed clouds (half res)
 layout(set = 0, binding = 22) uniform sampler2D cloudHistPrevDist;  // ... x = cloud distance, y = scene view depth
 layout(set = 0, binding = 23) uniform sampler2D precipOcclusion;    // top-down depth of roofs and ground (precipVP)
+layout(set = 0, binding = 24) uniform samplerCube weatherCube2;   // planet frame: cirrus, fog, wind, lightning potential
 
 const int WAVE_COUNT = 12;
 const float UV_PERIOD = 1024.0;  // water::kUvPeriod
 const float TAU = 6.28318530718;
 const float WATER_IOR = 1.333;
+const vec3 LIGHTNING_COLOR = vec3(0.78, 0.84, 1.0);  // a flash's light (bluish white)
 
 // Light colours of the water body (linear).
 const vec3 WATER_SHALLOW = vec3(0.05, 0.30, 0.33);
@@ -154,6 +168,7 @@ vec3 rippleSlope(vec3 rel, vec3 up, float minWavelength) {
         for (int h = 2; h <= 3; ++h) {
             float k = a.w * float(h);
             float fade = waveLodFade(TAU / k, minWavelength);
+            if (fade <= 0.0) continue;
             float amp = b.x * 0.35 / float(h) * fade;
             slope += dirT * (amp * k * cos(theta * float(h) + float(i * h)));
         }
@@ -210,6 +225,21 @@ float caustics(vec2 uv, float t, float sharpness, float size) {
     return causticLayer(uv + drift, 16.0 * size, t, sharpness) * 0.65 +
            causticLayer(uv - drift * 0.7 + 17.0, 12.8 * size, t * 1.13, sharpness) * 0.55;
 }
+
+// Zonal wind bands (src/WeatherSystems.h): from south to north the polar easterlies, westerlies, trade winds (both
+// hemispheres, about the thermal equator), westerlies, polar easterlies. Each band turns rigidly about the spin
+// axis (+y), so nothing shears inside a band; across a boundary the two bands' fields are blended.
+// Returns 0..4: the band, plus the blend towards the next one. y = sin(latitude).
+float bandCoord(float y) {
+    const float W = 0.03;
+    vec4 e = frame.bandEdges;
+    return smoothstep(e.x - W, e.x + W, y) + smoothstep(e.y - W, e.y + W, y) + smoothstep(e.z - W, e.z + W, y) +
+           smoothstep(e.w - W, e.w + W, y);
+}
+vec2 cloudBandCS(int i) { vec4 r = frame.cloudBands[i >> 1]; return (i & 1) == 0 ? r.xy : r.zw; }
+vec2 frontBandCS(int i) { vec4 r = frame.frontBands[i >> 1]; return (i & 1) == 0 ? r.xy : r.zw; }
+// Where a point now was before its band turned east by the angle with (cos, sin) cs: the field's lookup position.
+vec3 unturn(vec3 p, vec2 cs) { return vec3(cs.x * p.x - cs.y * p.z, p.y, cs.y * p.x + cs.x * p.z); }
 
 // Interleaved gradient noise, for dithering ray-march start points.
 float ign(vec2 pixel) {

@@ -2,7 +2,16 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <system_error>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -12,9 +21,15 @@ namespace {
 // The directory holding the running executable, or empty if it cannot be resolved.
 const fs::path& exeDir() {
     static const fs::path dir = [] {
+#ifdef _WIN32
+        wchar_t buf[32768];
+        const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+        return (n == 0 || n >= std::size(buf)) ? fs::path() : fs::path(buf).parent_path();
+#else
         std::error_code ec;
         const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
         return ec ? fs::path() : exe.parent_path();
+#endif
     }();
     return dir;
 }

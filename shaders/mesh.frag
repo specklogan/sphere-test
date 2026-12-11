@@ -177,7 +177,8 @@ void main() {
     vec3 groundLight = GROUND_ALBEDO * (frame.sunIllum.rgb / PI * sunT * max(sunMu, 0.0) +
                                         frame.moonIllum.rgb / PI * moonT * max(moonMu, 0.0) + skyLight);
     vec3 ambient = (mix(groundLight, skyLight, dot(N, localUp) * 0.5 + 0.5) * AMBIENT_BOOST) * skyVis
-                 + vec3(CAVE_AMBIENT * daylight() / frame.misc.x);
+                 + vec3(CAVE_AMBIENT * daylight() / frame.misc.x)
+                 + frame.lightningAmbient.rgb * (max(dot(N, localUp), 0.0) * 0.6 + 0.4) * skyVis;  // lightning
     // A torch is lit by its own flame as if at the light's centre.
     vec3 torches = inTorch == 1 ? TORCH_COLOR : torchLight(inRelPos, N);
     float blockVis = blockIn / (4.0 - 3.0 * blockIn);

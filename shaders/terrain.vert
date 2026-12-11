@@ -84,7 +84,8 @@ void main() {
     } else {
         float s = float(node.cellSize);
         float height = float(w0.y >> 16);
-        outUV = dir < 4 ? vec2(float(tu) * s, o.z != 0 ? 0.0 : height) : vec2(float(o.x) * s, float(o.y) * s);
+        vec2 span = vec2(faceSpan(bits));
+        outUV = dir < 4 ? vec2(float(tu) * s, o.z != 0 ? 0.0 : height) : vec2(float(o.x) * s * span.x, float(o.y) * s * span.y);
     }
     gl_Position = frame.viewProj * vec4(rel, 1.0);
 }

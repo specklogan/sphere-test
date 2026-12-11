@@ -37,5 +37,15 @@ void main() {
     }
     vec4 c = nearestDiff > 0.1 ? nearest : sum / max(weightSum, 1e-6);
     if (c.a > 0.999) discard;
+    // Lightning lights the cloud around it from inside. Added here, at full resolution and with no history, so
+    // a flash shows at once and leaves no trail.
+    if (frame.lightning.w > 0.0) {
+        // How close the view ray passes the flash (not beyond the cloud it sees), for a soft glow around it.
+        vec3 dir = normalize(viewRayFromNdc(gl_FragCoord.xy * frame.viewport.zw * 2.0 - 1.0));
+        float cloudDist = texelFetch(cloudDepthTex, clamp(base, ivec2(0), halfSize - 1), 0).x;
+        float t = clamp(dot(dir, frame.lightning.xyz), 0.0, max(cloudDist, 1.0) * 1.5);
+        float glow = frame.lightning.w * exp(-length(dir * t - frame.lightning.xyz) / 1800.0);
+        c.rgb += LIGHTNING_COLOR * glow * (1.0 - c.a) * 0.6;
+    }
     outColor = c;
 }

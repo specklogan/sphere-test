@@ -1,5 +1,6 @@
 #include "Gui.h"
 
+#include "Weather.h"
 #include "WorldSave.h"
 
 #include <GLFW/glfw3.h>
@@ -70,7 +71,11 @@ std::string formatDate(int64_t seconds) {
     if (seconds <= 0) return "never";
     const std::time_t t = static_cast<std::time_t>(seconds);
     std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
     localtime_r(&t, &tm);
+#endif
     char buf[32];
     std::strftime(buf, sizeof(buf), "%m/%d/%y %H:%M", &tm);
     return buf;
@@ -120,7 +125,7 @@ const std::vector<Block>& Gui::items() {
 }
 
 void Gui::open(Screen s) {
-    sliderDrag_ = false;
+    sliderDrag_ = -1;
     if ((s == Screen::Options || s == Screen::Controls) && (screen_ == Screen::Pause || screen_ == Screen::Title))
         optionsParent_ = screen_;
     const Screen previous = screen_;
@@ -227,9 +232,9 @@ std::vector<Gui::Button> Gui::buttons() const {
         }
         case Screen::Options:
         case Screen::Controls: {
-            // Placeholders, disabled while settings are under construction, except the Display mode button.
+            // Placeholders, disabled while settings are under construction, except FOV, Video Settings and Display.
             static constexpr std::array<const char*, 6> kOptionsLabels = {
-                "FOV: Normal", "Render Distance", "Display", "Sound...", "Mouse Sensitivity", "Language..."};
+                "FOV", "Video Settings...", "Display", "Sound...", "Mouse Sensitivity", "Language..."};
             // What the default bindings are (Gameplay.cs), shown but not yet rebindable.
             static constexpr std::array<const char*, 10> kControlsLabels = {
                 "Forward: W", "Back: S", "Left: A", "Right: D", "Jump / Up: Space", "Down: Left Ctrl",
@@ -240,17 +245,45 @@ std::vector<Gui::Button> Gui::buttons() const {
             const float top = std::floor(virtualH_ / 6.0f) + 12.0f;
             for (int i = 0; i < n; ++i)
                 out.push_back({cx - 155 + (i % 2) * 160, top + (i / 2) * 24, 150, 20, labels[i], false, kDisabled});
-            if (options) {  // the one working setting so far, in place of "Video Settings..."
+            if (options) {
+                out[0] = {out[0].x, out[0].y, 150, 20, sliderLabel(kFov, sliderShown(kFov)), true, kFov};
+                out[1].enabled = true;
+                out[1].id = kVideoSettings;
                 Button& display = out[2];
                 display.label = std::string("Display: ") + displayModeName(displayMode_);
                 display.enabled = true;
                 display.id = kDisplayMode;
-                const int v = shownGuiScale();
-                out.push_back({cx - 155, top + 3 * 24, 150, 20,
-                               v == 0 ? std::string("GUI Scale: Auto") : "GUI Scale: " + std::to_string(v), true, kGuiScale});
+                out.push_back({cx - 155, top + 3 * 24, 150, 20, sliderLabel(kGuiScale, sliderShown(kGuiScale)), true,
+                               kGuiScale});
             }
             const int rows = options ? (n + 2) / 2 : (n + 1) / 2;  // options: plus the GUI Scale row
             out.push_back({cx - 100, std::min(top + rows * 24 + 12, virtualH_ - 28), 200, 20, "Done", true, kDone});
+            break;
+        }
+        case Screen::VideoSettings: {
+            static const char* const kShadowNames[] = {"Off", "Low", "Medium", "High"};
+            static const char* const kCloudNames[] = {"Off", "Fast", "Fancy"};
+            const VideoSettings& v = video_;
+            auto onOff = [](bool b) { return std::string(b ? "On" : "Off"); };
+            const std::vector<std::pair<std::string, int>> controls = {
+                {std::string("Graphics: ") + graphicsPresetName(presetOf(v)), kPreset},
+                {sliderLabel(kRenderDistance, sliderShown(kRenderDistance)), kRenderDistance},
+                {std::string("Shadows: ") + kShadowNames[std::clamp(v.shadows, 0, 3)], kShadows},
+                {sliderLabel(kShadowDistance, sliderShown(kShadowDistance)), kShadowDistance},
+                {std::string("Clouds: ") + kCloudNames[std::clamp(v.clouds, 0, 2)], kClouds},
+                {std::string("Anti-aliasing: ") + antiAliasingName(v.antiAliasing), kAntiAliasing},
+                {"Bloom: " + onOff(v.bloom), kBloom},
+                {std::string("Rain/Snow: ") + (v.particles == 0 ? "Fewer" : "All"), kParticles},
+                {"VSync: " + onOff(v.vsync), kVsync},
+                {std::string("Weather: ") + Weather::overrideName(static_cast<Weather::Override>(weather_)), kWeather},
+            };
+            const float top = std::floor(virtualH_ / 6.0f) + 12.0f;
+            const int n = static_cast<int>(controls.size());
+            for (int i = 0; i < n; ++i)
+                out.push_back({cx - 155 + (i % 2) * 160, top + (i / 2) * 24, 150, 20, controls[i].first,
+                               !(controls[i].second == kShadowDistance && v.shadows == 0), controls[i].second});
+            out.push_back({cx - 100, std::min(top + ((n + 1) / 2) * 24 + 12, virtualH_ - 28), 200, 20, "Done", true,
+                           kVideoDone});
             break;
         }
         case Screen::Title: {
@@ -336,6 +369,58 @@ void Gui::click(int id, std::vector<Action>& out) {
             out.push_back({Action::Kind::SetDisplayMode, Block::Air, static_cast<int>(next)});
             break;
         }
+        case kVideoSettings: open(Screen::VideoSettings); break;
+        case kVideoDone: open(Screen::Options); break;
+        case kPreset: {  // Low -> Medium -> High -> Ultra -> Low (Custom goes to Low)
+            const GraphicsPreset p = presetOf(video_);
+            const GraphicsPreset next = p == GraphicsPreset::Low      ? GraphicsPreset::Medium
+                                        : p == GraphicsPreset::Medium ? GraphicsPreset::High
+                                        : p == GraphicsPreset::High   ? GraphicsPreset::Ultra
+                                                                      : GraphicsPreset::Low;
+            emitVideo(applyPreset(video_, next), out);
+            break;
+        }
+        case kShadows: {
+            VideoSettings v = video_;
+            v.shadows = (v.shadows + 1) % 4;
+            emitVideo(v, out);
+            break;
+        }
+        case kClouds: {
+            VideoSettings v = video_;
+            v.clouds = (v.clouds + 1) % 3;
+            emitVideo(v, out);
+            break;
+        }
+        case kAntiAliasing: {
+            VideoSettings v = video_;
+            v.antiAliasing = static_cast<AntiAliasing>((static_cast<int>(v.antiAliasing) + 1) % 4);
+            emitVideo(v, out);
+            break;
+        }
+        case kBloom: {
+            VideoSettings v = video_;
+            v.bloom = !v.bloom;
+            emitVideo(v, out);
+            break;
+        }
+        case kWeather: {
+            weather_ = (weather_ + 1) % static_cast<int>(Weather::Override::Count);
+            out.push_back({Action::Kind::SetWeather, Block::Air, weather_});
+            break;
+        }
+        case kParticles: {
+            VideoSettings v = video_;
+            v.particles = v.particles == 0 ? 1 : 0;
+            emitVideo(v, out);
+            break;
+        }
+        case kVsync: {
+            VideoSettings v = video_;
+            v.vsync = !v.vsync;
+            emitVideo(v, out);
+            break;
+        }
         case kSingleplayer: open(Screen::WorldList); break;
         case kQuitGame: out.push_back({Action::Kind::Quit}); break;
         case kPlaySelected:
@@ -396,17 +481,19 @@ void Gui::submit(std::vector<Action>& out) {
 }
 
 void Gui::mouseButton(int button, int action, const HotbarState& hotbar, std::vector<Action>& out) {
-    if (sliderDrag_ && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
-        sliderDrag_ = false;
-        if (sliderValue_ != guiScalePreference()) out.push_back({Action::Kind::SetGuiScale, Block::Air, sliderValue_});
+    if (sliderDrag_ >= 0 && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
+        const int id = sliderDrag_;
+        sliderDrag_ = -1;
+        commitSlider(id, sliderValue_, out);
         return;
     }
     if (action != GLFW_PRESS) return;
-    if (button == GLFW_MOUSE_BUTTON_LEFT && screen_ == Screen::Options) {
-        const std::vector<Button> list = buttons();
-        if (const Button* s = findButton(list, kGuiScale); s && inside(cursorGui(), s->x, s->y, s->w, s->h)) {
-            sliderDrag_ = true;
-            sliderValue_ = sliderValueAt(*s, cursorGui().x);
+    if (button == GLFW_MOUSE_BUTTON_LEFT && (screen_ == Screen::Options || screen_ == Screen::VideoSettings)) {
+        for (const Button& s : buttons()) {
+            if (!isSlider(s.id) || !s.enabled || !inside(cursorGui(), s.x, s.y, s.w, s.h)) continue;
+            sliderDrag_ = s.id;
+            sliderValue_ = sliderValueAt(s, cursorGui().x);
+            if (s.id != kGuiScale) commitSlider(s.id, sliderValue_, out);
             return;
         }
     }
@@ -461,11 +548,12 @@ void Gui::mouseButton(int button, int action, const HotbarState& hotbar, std::ve
     if (fieldCount() > 0) focused_ = -1;  // clicked elsewhere
 }
 
-void Gui::cursor(double x, double y) {
+void Gui::cursor(double x, double y, std::vector<Action>* out) {
     cursorX_ = x, cursorY_ = y;
-    if (sliderDrag_) {
+    if (sliderDrag_ >= 0) {
         const std::vector<Button> list = buttons();
-        if (const Button* s = findButton(list, kGuiScale)) sliderValue_ = sliderValueAt(*s, cursorGui().x);
+        if (const Button* s = findButton(list, sliderDrag_)) sliderValue_ = sliderValueAt(*s, cursorGui().x);
+        if (out && sliderDrag_ != kGuiScale) commitSlider(sliderDrag_, sliderValue_, *out);  // live
     }
 }
 
@@ -475,33 +563,93 @@ const Gui::Button* Gui::findButton(const std::vector<Button>& list, int id) cons
     return nullptr;
 }
 
-int Gui::shownGuiScale() const {
-    return std::min(sliderDrag_ ? sliderValue_ : guiScalePreference(), maxScale_);
+bool Gui::isSlider(int id) {
+    return id == kGuiScale || id == kFov || id == kRenderDistance || id == kShadowDistance;
+}
+
+void Gui::sliderRange(int id, int& lo, int& hi) const {
+    switch (id) {
+        case kFov: lo = VideoSettings::kMinFov, hi = VideoSettings::kMaxFov; break;
+        case kRenderDistance: lo = VideoSettings::kMinRenderDistance, hi = VideoSettings::kMaxRenderDistance; break;
+        case kShadowDistance:
+            lo = VideoSettings::kMinShadowDistance / VideoSettings::kShadowDistanceStep;
+            hi = VideoSettings::kMaxShadowDistance / VideoSettings::kShadowDistanceStep;
+            break;
+        default: lo = 0, hi = maxScale_; break;  // GUI Scale: 0 (Auto), 1 .. maxScale_
+    }
+}
+
+int Gui::sliderStored(int id) const {
+    switch (id) {
+        case kFov: return video_.fov;
+        case kRenderDistance: return video_.renderDistance;
+        case kShadowDistance: return video_.shadowDistance / VideoSettings::kShadowDistanceStep;
+        default: return guiScalePreference();
+    }
+}
+
+int Gui::sliderShown(int id) const {
+    int lo, hi;
+    sliderRange(id, lo, hi);
+    return std::clamp(sliderDrag_ == id ? sliderValue_ : sliderStored(id), lo, hi);
+}
+
+std::string Gui::sliderLabel(int id, int v) const {
+    switch (id) {
+        case kFov: return v == 70 ? std::string("FOV: Normal") : "FOV: " + std::to_string(v);
+        case kRenderDistance: return "Render Distance: " + std::to_string(v);
+        case kShadowDistance: return "Shadow Distance: " + std::to_string(v * VideoSettings::kShadowDistanceStep);
+        default: return v == 0 ? std::string("GUI Scale: Auto") : "GUI Scale: " + std::to_string(v);
+    }
+}
+
+void Gui::commitSlider(int id, int v, std::vector<Action>& out) {
+    if (v == sliderStored(id)) return;
+    VideoSettings video = video_;
+    switch (id) {
+        case kFov: video.fov = v; break;
+        case kRenderDistance: video.renderDistance = v; break;
+        case kShadowDistance: video.shadowDistance = v * VideoSettings::kShadowDistanceStep; break;
+        default: out.push_back({Action::Kind::SetGuiScale, Block::Air, v}); return;
+    }
+    emitVideo(video, out);
+}
+
+void Gui::emitVideo(const VideoSettings& v, std::vector<Action>& out) {
+    video_ = v;  // shown at once; App echoes it back through setVideoSettings
+    Action a{Action::Kind::SetVideo};
+    a.video = v;
+    out.push_back(std::move(a));
 }
 
 int Gui::sliderValueAt(const Button& s, float x) const {
+    int lo, hi;
+    sliderRange(s.id, lo, hi);
     const float t = std::clamp((x - (s.x + 4)) / (s.w - 8), 0.0f, 1.0f);
-    return static_cast<int>(std::lround(t * maxScale_));  // 0 (Auto), 1 .. maxScale_
+    return lo + static_cast<int>(std::lround(t * (hi - lo)));
 }
 
 void Gui::drawSlider(UiBuilder& b, const Button& s, bool hover) {
     // The track: a dark recessed bar; the handle: a small button at the value.
     b.rect(s.x, s.y, s.w, s.h, {0, 0, 0, 255});
     b.rect(s.x + 1, s.y + 1, s.w - 2, s.h - 2, {44, 44, 44, 255});
-    const float t = maxScale_ > 0 ? static_cast<float>(shownGuiScale()) / maxScale_ : 0.0f;
+    int lo, hi;
+    sliderRange(s.id, lo, hi);
+    const float t = hi > lo ? static_cast<float>(sliderShown(s.id) - lo) / (hi - lo) : 0.0f;
     const float hx = std::floor(s.x + t * (s.w - 8));
-    drawButton(b, Button{hx, s.y, 8, s.h, "", true, kGuiScale}, hover);
-    const Color text = hover ? kTextHover : kTextWhite;
+    drawButton(b, Button{hx, s.y, 8, s.h, "", s.enabled, s.id}, hover && s.enabled);
+    const Color text = !s.enabled ? kTextDark : hover ? kTextHover : kTextWhite;
     centeredText(b, s.x + s.w * 0.5f, s.y + std::floor((s.h - 7) * 0.5f), fitText(s.label, s.w - 6), text);
 }
 
 void Gui::scroll(double dy, std::vector<Action>& out) {
     if (dy == 0.0) return;
-    if (screen_ == Screen::Options && !sliderDrag_) {  // the wheel over the GUI Scale slider steps it
-        const std::vector<Button> list = buttons();
-        if (const Button* s = findButton(list, kGuiScale); s && inside(cursorGui(), s->x, s->y, s->w, s->h)) {
-            const int v = std::clamp(shownGuiScale() + (dy > 0.0 ? 1 : -1), 0, maxScale_);
-            if (v != guiScalePreference()) out.push_back({Action::Kind::SetGuiScale, Block::Air, v});
+    if ((screen_ == Screen::Options || screen_ == Screen::VideoSettings) && sliderDrag_ < 0) {
+        for (const Button& s : buttons()) {  // the wheel over a slider steps it
+            if (!isSlider(s.id) || !s.enabled || !inside(cursorGui(), s.x, s.y, s.w, s.h)) continue;
+            int lo, hi;
+            sliderRange(s.id, lo, hi);
+            commitSlider(s.id, std::clamp(sliderShown(s.id) + (dy > 0.0 ? 1 : -1), lo, hi), out);
             return;
         }
     }
@@ -565,6 +713,7 @@ void Gui::key(int key, int action, int mods, const HotbarState& hotbar, std::vec
         switch (screen_) {
             case Screen::Options:
             case Screen::Controls: open(optionsParent_); break;
+            case Screen::VideoSettings: open(Screen::Options); break;
             case Screen::Title:
             case Screen::Loading: break;
             case Screen::WorldList: open(Screen::Title); break;
@@ -800,7 +949,13 @@ void Gui::build(uint32_t width, uint32_t height, const HotbarState& hotbar, std:
         case Screen::Controls: {
             const float t = list.front().y;
             centeredText(b, cx, std::max(4.0f, t - 26), screen_ == Screen::Options ? "Options" : "Controls", kTextTitle);
-            centeredText(b, cx, std::max(14.0f, t - 13), "- Under construction -", kTextYellow);
+            if (screen_ == Screen::Controls)
+                centeredText(b, cx, std::max(14.0f, t - 13), "- Under construction -", kTextYellow);
+            break;
+        }
+        case Screen::VideoSettings: {
+            const float t = list.front().y;
+            centeredText(b, cx, std::max(4.0f, t - 20), "Video Settings", kTextTitle);
             break;
         }
         case Screen::Title: drawTitle(b, out); break;
@@ -850,7 +1005,7 @@ void Gui::build(uint32_t width, uint32_t height, const HotbarState& hotbar, std:
     const glm::vec2 c = cursorGui();
     for (const Button& button : list) {
         const bool hover = button.enabled && inside(c, button.x, button.y, button.w, button.h);
-        if (button.id == kGuiScale) drawSlider(b, button, hover || sliderDrag_);
+        if (isSlider(button.id)) drawSlider(b, button, hover || sliderDrag_ == button.id);
         else drawButton(b, button, hover);
     }
     for (int i = 0; i < fieldCount(); ++i)

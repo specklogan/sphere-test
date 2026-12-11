@@ -1,13 +1,12 @@
 // Cascaded sun shadow maps. Requires common.glsl.
 
-const float SHADOW_SIZE = 2048.0;
-
 // Visibility in cascade i, or -1 when rel is outside it (a cascade drawn a few frames ago may no longer
 // cover the whole view after a fast turn).
 float sampleCascade(int i, vec3 rel) {
+    float SHADOW_SIZE = float(textureSize(shadowMap, 0).x);  // the Shadows setting picks the map size
     vec4 c = frame.cascadeVP[i] * vec4(rel, 1.0);
     vec2 uv = c.xy * 0.5 + 0.5;
-    const float margin = 2.0 / SHADOW_SIZE;
+    float margin = 2.0 / SHADOW_SIZE;
     if (any(lessThan(uv, vec2(margin))) || any(greaterThan(uv, vec2(1.0 - margin))) || c.z > 1.0) return -1.0;
     // Four bilinear compare taps (each a 2x2 PCF in hardware): a soft 4x4-texel footprint.
     const vec2 taps[4] = vec2[](vec2(-0.6, -1.4), vec2(1.4, -0.6), vec2(-1.4, 0.6), vec2(0.6, 1.4));

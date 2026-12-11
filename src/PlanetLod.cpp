@@ -10,7 +10,6 @@
 
 namespace {
 
-constexpr double kSplitFactor = 2.0;    // split when closer than this many node widths
 constexpr double kTerrainMargin = 700;  // max |height| of terrain, for conservative node bounds
 constexpr size_t kMaxUploadsPerFrame = 24;
 constexpr uint64_t kEvictAfterFrames = 90;
@@ -67,8 +66,11 @@ double PlanetLod::distanceTo(const NodeKey& key) const {
     return std::sqrt(hGap * hGap + vGap * vGap);
 }
 
+std::atomic<double> PlanetLod::splitFactor_{2.0};
+
 bool PlanetLod::shouldSplit(const NodeKey& key) const {
-    return key.level > 0 && distanceTo(key) < kSplitFactor * planet::kChunkSize * key.cellSize();
+    return key.level > 0 &&
+           distanceTo(key) < splitFactor_.load(std::memory_order_relaxed) * planet::kChunkSize * key.cellSize();
 }
 
 bool PlanetLod::ready(const NodeKey& key) const {
@@ -207,12 +209,15 @@ void PlanetLod::receiveResults() {
 }
 
 void PlanetLod::submitJobs() {
-    std::vector<std::pair<double, NodeKey>> sorted;
+    std::vector<std::pair<double, NodeKey>>& sorted = sortedRequests_;  // reused: no allocation per frame
+    sorted.clear();
     sorted.reserve(requests_.size());
     for (const NodeKey& k : requests_) sorted.emplace_back(distanceTo(k), k);
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    const size_t maxInFlight = jobs_.threadCount() * 2;
+    // Slots only free up when the main thread receives results (once per frame), so a deep queue keeps the
+    // workers busy between frames. Jobs the camera has left behind are skipped cheaply by the workers.
+    const size_t maxInFlight = jobs_.threadCount() * 6;
     for (const auto& [dist, key] : sorted) {
         if (inFlight_ >= maxInFlight) break;
         Entry& e = entries_.at(key);

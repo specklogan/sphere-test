@@ -18,6 +18,7 @@ layout(set = 2, binding = 8, rgba16f) uniform writeonly image2D outColor;
 layout(set = 2, binding = 9, rg32f) uniform writeonly image2D outDist;
 
 const int MAX_STEPS = 64;
+const int FAST_STEPS = 36;  // the "Fast" cloud setting
 const int LIGHT_STEPS = 4;
 const float LIGHT_DIST[LIGHT_STEPS] = float[](30.0, 90.0, 200.0, 420.0);
 const float COVERAGE_TEXEL = 67.0;  // blocks per coverage texel at the cloud layer
@@ -26,6 +27,50 @@ const int CURTAIN_STEPS = 6;
 const float CURTAIN_START = 250.0;      // nearer rain is the haze and the particles' job
 const float CURTAIN_RANGE = 20000.0;
 const float CURTAIN_EXTINCTION = 0.00022;  // per block at precipitation rate 1
+const float CIRRUS_ALT = 4800.0;           // the cirrus sheet's altitude (atmosphere::kCirrusAltitude)
+const float CIRRUS_OPACITY = 0.3;          // optical depth of the densest cirrus, straight through
+
+// Cirrus: a thin, fibrous sheet high above the cloud shell (one lookup where the ray crosses it). Thin cirrus
+// scatters forwards; a thick veil (cirrostratus) shows the 22 degree halo around the sun or moon.
+// Returns premultiplied light with aerial perspective, and the opacity, at distance dist.
+bool cirrusLayer(vec3 cam, vec3 dir, float h, float mu, float sceneDist, vec2 screenUv, vec3 L, vec3 keyIllum,
+                 float cosTheta, out vec3 lum, out float opacity, out float dist) {
+    lum = vec3(0.0);
+    opacity = 0.0;
+    dist = 0.0;
+    vec2 hit = raySphere(h, mu, CIRRUS_ALT);
+    float t;
+    if (h < CIRRUS_ALT) {
+        if (raySphere(h, mu, 0.0).x > 0.0) return false;  // the ground is in the way
+        t = hit.y;
+    } else {
+        if (hit.x < 0.0) return false;
+        t = hit.x;
+    }
+    if (t <= 0.0 || t > sceneDist) return false;
+    vec3 p = cam + dir * t;
+    float cover = textureLod(weatherCube2, p, 0.0).r;
+    if (cover < 0.03) return false;
+    float lod = clamp(log2(max(t / 1500.0, 1.0)), 0.0, 4.0);
+    float n = cloudCells(p, lod).b;
+    float veil = smoothstep(0.65, 1.0, cover);
+    float density = max(clamp(n * cover * 2.5, 0.0, 1.0), veil * 0.4);
+    float r = length(p);
+    float muHit = abs(dot(dir, p / r));
+    opacity = 1.0 - exp(-density * CIRRUS_OPACITY / max(muHit, 0.1));
+    if (opacity < 0.004) return false;
+    vec3 keyLight = keyIllum * sunTransmittance(CIRRUS_ALT, dot(p, L) / r);
+    vec3 ambient = skyIrradiance(CIRRUS_ALT, dot(p, frame.sunDir.xyz) / r) +
+                   moonSkyIrradiance(CIRRUS_ALT, dot(p, frame.moonDir.xyz) / r);
+    float phase = mix(hgPhase(0.6, cosTheta), hgPhase(-0.1, cosTheta), 0.3);
+    float halo = h < CIRRUS_ALT ? exp(-pow((acos(clamp(cosTheta, -1.0, 1.0)) - 0.384) / 0.012, 2.0)) * veil * 0.12 : 0.0;
+    lum = (keyLight * (phase * 2.0 + halo * vec3(1.0, 0.93, 0.85)) + ambient * 0.5) * opacity;
+    vec3 inscatter, transmit;
+    aerialPerspective(screenUv, t, inscatter, transmit);
+    lum = lum * transmit + inscatter * opacity;
+    dist = t;
+    return true;
+}
 
 // The distance range of the ray inside the cloud shell (first entry to last exit).
 bool shellSegment(float h, float mu, out float t0, out float t1) {
@@ -102,6 +147,8 @@ void main() {
                 vec3 p = cam + dir * t;
                 vec4 w = weatherAtPoint(p);
                 if (w.b <= 0.01) continue;
+                w.b *= precipColumn(p, w);  // only under the cloud cells: shafts under showers, sheets under fronts
+                if (w.b <= 0.01) continue;
                 float r = length(p);
                 float ph = r - R;
                 // Snow is denser to the eye and whiter; rain under a storm is dark grey.
@@ -126,11 +173,24 @@ void main() {
         }
     }
 
+    vec3 cirrusLum;
+    float cirrusOpacity, cirrusDist;
+    bool cirrus = cirrusLayer(cam, dir, h, mu, sceneDist, screenUv, L, keyIllum, cosTheta, cirrusLum, cirrusOpacity,
+                              cirrusDist);
+
     float t0, t1;
     bool shell = shellSegment(h, mu, t0, t1) && t0 < sceneDist;
     if (!shell) {
-        imageStore(outColor, qpx, vec4(curtainLum, curtainTrans));
-        imageStore(outDist, qpx, vec2(curtainTrans < 1.0 ? curtainDist : min(sceneDist, 1e6), viewZ).xyxy);
+        vec3 lum = curtainLum;
+        float trans = curtainTrans;
+        float dist = curtainTrans < 1.0 ? curtainDist : min(sceneDist, 1e6);
+        if (cirrus) {
+            lum = h > CIRRUS_ALT ? cirrusLum + (1.0 - cirrusOpacity) * lum : lum + trans * cirrusLum;
+            if (trans > 0.7) dist = cirrusDist;
+            trans *= 1.0 - cirrusOpacity;
+        }
+        imageStore(outColor, qpx, vec4(lum, trans));
+        imageStore(outDist, qpx, vec2(dist, viewZ).xyxy);
         return;
     }
     t1 = min(t1, min(sceneDist, t0 + 60000.0));
@@ -154,9 +214,14 @@ void main() {
     float trans = 1.0;
     float weightedDist = 0.0, weightSum = 0.0;
     float prev = t0;
+    // Cloud quality (cloudParams.w): 2 = fancy, the full march; 1 = fast, fewer and coarser steps.
+    bool fancy = frame.cloudParams.w > 1.5;
+    int steps = fancy ? MAX_STEPS : FAST_STEPS;
+    int lightStart = fancy ? 0 : 1, lightStride = fancy ? 1 : 2;
     for (int i = 0; i < MAX_STEPS; ++i) {
+        if (i >= steps) break;
         // Quadratic spacing: fine steps where the ray enters the layer, coarse ones far away.
-        float f = (float(i) + 1.0) / float(MAX_STEPS);
+        float f = (float(i) + 1.0) / float(steps);
         float t = t0 + (t1 - t0) * f * f;
         float dt = t - prev;
         float ts = prev + dt * jitter;
@@ -172,7 +237,7 @@ void main() {
         // Light from the key light: optical depth through the cloud towards it (coverage only, no erosion; the
         // weather barely changes over the light march, so this step's is reused).
         float od = 0.0, prevD = 0.0;
-        for (int k = 0; k < LIGHT_STEPS; ++k) {
+        for (int k = lightStart; k < LIGHT_STEPS; k += lightStride) {
             vec3 q = p + L * LIGHT_DIST[k];
             float qh = length(q) - R;
             od += cloudDensityW(q, qh, 1.0, false, w) * (LIGHT_DIST[k] - prevD);
@@ -216,9 +281,15 @@ void main() {
         float opacity = 1.0 - trans;
         lum = lum * transmit + inscatter * opacity;
     }
-    // The curtains lie in front of the cloud layer.
+    // The curtains lie in front of the cloud layer; the cirrus behind it (or in front, seen from above).
     lum = curtainLum + curtainTrans * lum;
     if (curtainTrans < 0.5) dist = curtainDist;
-    imageStore(outColor, qpx, vec4(lum, curtainTrans * trans));
+    trans *= curtainTrans;
+    if (cirrus) {
+        lum = h > CIRRUS_ALT ? cirrusLum + (1.0 - cirrusOpacity) * lum : lum + trans * cirrusLum;
+        if (trans > 0.7) dist = cirrusDist;
+        trans *= 1.0 - cirrusOpacity;
+    }
+    imageStore(outColor, qpx, vec4(lum, trans));
     imageStore(outDist, qpx, vec2(dist, viewZ).xyxy);
 }

@@ -6,6 +6,8 @@
 #include "WorldMap.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
@@ -112,7 +114,11 @@ glm::u8vec3 blockColor(Block b) {
     }
 }
 
-Terrain::Terrain(uint32_t seed) : seed_(seed), trees_(!std::getenv("WORLDTHING_NO_TREES")),
+namespace {
+std::atomic<uint64_t> g_terrainInstances{0};
+}  // namespace
+
+Terrain::Terrain(uint32_t seed) : instance_(++g_terrainInstances), seed_(seed), trees_(!std::getenv("WORLDTHING_NO_TREES")),
       plants_(!std::getenv("WORLDTHING_NO_PLANTS")) {
     std::array<uint8_t, 256> p;
     std::iota(p.begin(), p.end(), 0);
@@ -623,8 +629,35 @@ Block Terrain::canopyLeaves(Biome biome) {
     }
 }
 
+namespace {
+
+// Per-thread direct-mapped cache of tree grid cells. A cell's tree depends only on the seed and the generated
+// terrain (never on edits), so entries stay valid for the Terrain's lifetime. blockAt checks 25 columns' trees
+// for every air cell, and each candidate otherwise costs a full column evaluation (the noise stack).
+struct TreeCellEntry {
+    uint64_t instance = 0;
+    uint64_t key = ~0ULL;
+    std::optional<std::pair<planet::Column, Tree>> tree;
+};
+thread_local std::array<TreeCellEntry, 2048> t_treeCells;
+
+}  // namespace
+
 std::optional<std::pair<planet::Column, Tree>> Terrain::treeInCell(int face, int gx, int gy, bool checkCaves) const {
     if (!trees_ || gx < 0 || gy < 0) return std::nullopt;
+    const uint64_t key = (uint64_t(face) << 56) | (uint64_t(checkCaves) << 55) | (uint64_t(uint32_t(gx)) << 27) |
+                         uint64_t(uint32_t(gy));
+    TreeCellEntry& e = t_treeCells[mix64(key) & (t_treeCells.size() - 1)];
+    if (e.instance != instance_ || e.key != key) {
+        e.tree = computeTreeInCell(face, gx, gy, checkCaves);
+        e.instance = instance_;
+        e.key = key;
+    }
+    return e.tree;
+}
+
+std::optional<std::pair<planet::Column, Tree>> Terrain::computeTreeInCell(int face, int gx, int gy,
+                                                                          bool checkCaves) const {
     const uint64_t hash = mix64((uint64_t(seed_) << 48) ^ (uint64_t(face) << 40) ^ (uint64_t(uint32_t(gx)) << 20) ^
                                 uint64_t(uint32_t(gy)) ^ 0x3ee5ULL);
     const int i = gx * kTreeGrid + static_cast<int>(hash % 3), j = gy * kTreeGrid + static_cast<int>((hash >> 2) % 3);
@@ -632,7 +665,8 @@ std::optional<std::pair<planet::Column, Tree>> Terrain::treeInCell(int face, int
     const double roll = static_cast<double>((hash >> 8) & 0xffff) / 65536.0;
     if (roll >= kMaxTreeDensity) return std::nullopt;
     const glm::dvec3 dir = planet::latticeDir(face, i + 0.5, j + 0.5);
-    const ColumnInfo info = column(dir);
+    // With caves on, the column's cave tile is needed below anyway and caches exactly this ColumnInfo.
+    const ColumnInfo info = checkCaves ? caves_->info({face, i, j}) : column(dir);
     if (info.h < info.water || !treeGround(info.top)) return std::nullopt;
     if (roll >= forestDensity(dir, info.biome)) return std::nullopt;
     if (checkCaves && groundCarved({face, i, j}, info.h)) return std::nullopt;

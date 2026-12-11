@@ -85,6 +85,9 @@ vec3 cellPoint(uvec2 corners, int cx, int cy, float u, float v, float layer) {
     return base + dir * layer;
 }
 
+// Cells a cube face record covers along u and v (greedy-merged top faces; 1 x 1 otherwise).
+ivec2 faceSpan(uint bits) { return ivec2(int((bits >> 25) & 7u) + 1, int((bits >> 28) & 7u) + 1); }
+
 // Decoded face corner: everything a vertex needs.
 struct FaceVertex {
     vec3 pos;  // node-local
@@ -136,7 +139,9 @@ FaceVertex faceVertex(uvec2 corners, uvec4 w0, uvec4 w1, int corner, uint cellSi
         fv.cornerIndex = cy * CORNER_ROW + cx;
         return fv;
     }
-    fv.cornerIndex = (cy + o.y) * CORNER_ROW + (cx + o.x);
+    // Merged top faces (ChunkMesher::mergeTopFaces) span faceSpan(bits) cells: their far corners.
+    ivec2 span = faceSpan(bits);
+    fv.cornerIndex = (cy + o.y * span.y) * CORNER_ROW + (cx + o.x * span.x);
     TerrainCorner c = loadCorner(corners, fv.cornerIndex);
     fv.pos = c.base + c.dir * float(o.z != 0 ? bottom + height : bottom);
     return fv;

@@ -48,11 +48,13 @@ inline constexpr float kCloudCoverage = 0.5f;      // unused: coverage comes fro
 inline constexpr float kCloudExtinction = 0.035f;  // per block at density 1
 inline constexpr float kCloudDetailScale = 1.0f / 700.0f;  // detail noise tiles every 700 blocks
 inline constexpr float kCloudShadowStrength = 0.9f;
-inline constexpr double kWindSpeed = 12.0;  // blocks per second at the cloud layer
+// The cells ride the zonal wind bands (WeatherSystems); this slow turn of the whole field about a tilted axis
+// keeps them changing shape as they go.
+inline constexpr double kWindSpeed = 1.5;  // blocks per second at the cloud layer
+inline constexpr float kCirrusAltitude = 4800.0f;  // the cirrus sheet (clouds.comp CIRRUS_ALT)
 
-// Weather (Weather.h, shaders/weather.comp). Fronts drift with the large-scale flow, much slower than the
-// cloud cells, and evolve as they go: a system some 7000 blocks across takes the best part of an hour to pass.
-inline constexpr double kFrontSpeed = 3.0;           // blocks per second
+// Weather (Weather.h, shaders/weather.comp). Fronts drift with the zonal wind bands (WeatherSystems), slower
+// than the cloud cells, and evolve as they go.
 inline constexpr double kWeatherEvolve = 1.6e-4;     // front noise domain units per second (decorrelates in ~1 h)
 inline constexpr float kSeasonAmplitude = 14.0f;     // degrees C of summer/winter swing at the poles
 

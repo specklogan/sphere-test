@@ -57,17 +57,20 @@ void main() {
     // how rough the surface is and where whitecaps gather. They break up the regular interference of the
     // fixed wave set, which otherwise repeats across a wide view.
     vec2 drift = vec2(t * 0.11, t * 0.07);
+    // (Each term is only evaluated where it has any weight: these noise lookups dominate the pass.)
     float bendAmount = smoothstep(30.0, 140.0, dist) * 2.5;
-    vec2 bend = (vec2(fbm2(uv + drift, 1.0 / 64.0), fbm2(uv - drift + 91.0, 1.0 / 64.0)) - 0.5) * 2.0 * bendAmount;
+    vec2 bend = vec2(0.0);
+    if (bendAmount > 0.0)
+        bend = (vec2(fbm2(uv + drift, 1.0 / 64.0), fbm2(uv - drift + 91.0, 1.0 / 64.0)) - 0.5) * 2.0 * bendAmount;
     float roughness = mix(0.55, 1.35, fbm2(uv * 1.0 - drift * 1.7 + 37.0, 1.0 / 128.0));
-    float whitecaps = smoothstep(0.38, 0.72, fbm2(uv + drift * 2.3 + 211.0, 1.0 / 64.0));
 
     // Analytic waves at pixel resolution: a wave needs ~4 pixels (1.6e-3 rad per pixel at 70 deg / 900 px).
     float minWavelength = max(dist * 0.0065, 0.25);
     WaveSample w = sampleWaves(rel, up, minWavelength, bend);
     float detail = mix(1.0, roughness, smoothstep(20.0, 80.0, dist));
-    vec3 slope = (w.slope * detail + rippleSlope(rel, up, minWavelength) * roughness * (1.0 - smoothstep(40.0, 120.0, dist)))
-                 * mix(0.25, 1.0, shallow);
+    float rippleWeight = 1.0 - smoothstep(40.0, 120.0, dist);
+    vec3 ripples = rippleWeight > 0.0 ? rippleSlope(rel, up, minWavelength) * roughness * rippleWeight : vec3(0.0);
+    vec3 slope = (w.slope * detail + ripples) * mix(0.25, 1.0, shallow);
 
     vec3 N = mix(normalize(inNormal), normalize(up - slope), inSurface);
     // Which side the camera sees is decided by where the camera is, never by the wave normal: at grazing
@@ -84,7 +87,7 @@ void main() {
     float blockVis = inBlockLight / (4.0 - 3.0 * inBlockLight);
     vec3 skyLight = overcastAmbient(skyIrradiance(h, sunMu) + moonSkyIrradiance(h, moonMu),
                                     textureLod(weatherCube, frame.cameraPos.xyz + rel, 0.0));
-    vec3 ambient = skyLight * skyVis +
+    vec3 ambient = (skyLight + frame.lightningAmbient.rgb) * skyVis +
                    (LAVA_LIGHT * blockVis + CAVE_AMBIENT * daylight()) / frame.misc.x + torchLight(rel, up) * 0.5;
     vec3 sun = frame.sunIllum.rgb / PI * sunT * visibility * sunGuard;
     moon *= sunGuard;
@@ -139,16 +142,21 @@ void main() {
     }
 
     // Foam: white crests where the Gerstner waves pinch, and bands rolling onto the shore.
-    float breakup = valueNoise(uv + vec2(t * 0.35, t * 0.2), 1.0) * 0.6 + valueNoise(uv - vec2(t * 0.3, 0.0), 2.0) * 0.4;
     float crest = smoothstep(0.30, 0.62, w.pinch) * smoothstep(0.1, 0.5, w.height / amplitude) * shallow;
-    crest *= mix(0.1, 1.0, whitecaps);
-    float crestFoam = smoothstep(0.35, 0.65, breakup + crest * 0.45) * crest;
-
     float shore = 1.0 - smoothstep(0.0, 1.8, depth);
-    float bands = smoothstep(0.45, 0.85, 0.5 + 0.5 * sin(depth * 5.0 - t * 1.6 + breakup * 4.0));
-    float shoreFoam = shore * max(bands * smoothstep(0.3, 0.6, breakup), 1.0 - smoothstep(0.05, 0.35, depth));
-
-    float foam = clamp(max(crestFoam, shoreFoam) * inSurface, 0.0, 1.0);
+    float foam = 0.0;
+    if ((crest > 0.0 || shore > 0.0) && inSurface > 0.0) {  // most of the sea has neither
+        float breakup = valueNoise(uv + vec2(t * 0.35, t * 0.2), 1.0) * 0.6 + valueNoise(uv - vec2(t * 0.3, 0.0), 2.0) * 0.4;
+        float crestFoam = 0.0;
+        if (crest > 0.0) {
+            float whitecaps = smoothstep(0.38, 0.72, fbm2(uv + drift * 2.3 + 211.0, 1.0 / 64.0));
+            crest *= mix(0.1, 1.0, whitecaps);
+            crestFoam = smoothstep(0.35, 0.65, breakup + crest * 0.45) * crest;
+        }
+        float bands = smoothstep(0.45, 0.85, 0.5 + 0.5 * sin(depth * 5.0 - t * 1.6 + breakup * 4.0));
+        float shoreFoam = shore * max(bands * smoothstep(0.3, 0.6, breakup), 1.0 - smoothstep(0.05, 0.35, depth));
+        foam = clamp(max(crestFoam, shoreFoam) * inSurface, 0.0, 1.0);
+    }
     vec3 foamColor = vec3(0.9, 0.95, 0.97) * (ambient * 2.0 + sun * max(dot(up, L), 0.0) * 0.9 +
                                               moon * max(moonMu, 0.0) * 0.9);
 

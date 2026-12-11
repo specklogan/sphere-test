@@ -9,8 +9,8 @@
 // cascade centres are snapped to whole shadow texels in planet-local double precision, so shadow edges do not
 // shimmer as the camera moves.
 inline constexpr int kShadowCascades = 4;
-inline constexpr uint32_t kShadowMapSize = 2048;
-inline constexpr float kShadowDistance = 1500.0f;
+inline constexpr uint32_t kShadowMapSize = 2048;    // default map size per cascade (the Shadows setting)
+inline constexpr float kShadowDistance = 1500.0f;  // default reach of the last cascade (the Shadow Distance setting)
 
 struct CascadeSet {
     std::array<glm::mat4, kShadowCascades> viewProj{};  // camera-relative position -> shadow clip space
@@ -31,5 +31,7 @@ struct CascadeSet {
 // cam is planet-local; view is the camera's rotation-only view matrix; sunDir points towards the sun.
 // depthClamp: casters beyond the near plane are clamped (VkPipelineRasterizationStateCreateInfo::depthClampEnable),
 // otherwise the light frustum is pulled back to include them.
+// mapSize: texels per cascade edge (for texel snapping); distance: the view depth the last cascade reaches.
 CascadeSet computeCascades(const glm::dvec3& cam, const glm::mat4& view, float fovY, float aspect,
-                           const glm::dvec3& sunDir, bool depthClamp);
+                           const glm::dvec3& sunDir, bool depthClamp, uint32_t mapSize = kShadowMapSize,
+                           float distance = kShadowDistance);

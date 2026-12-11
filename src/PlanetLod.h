@@ -55,6 +55,9 @@ public:
     size_t loadedNodes() const { return entries_.size(); }
     size_t jobsInFlight() const { return inFlight_; }
     // Nothing wanted is missing: no jobs running, none waiting to start or to upload.
+    // Render distance (the Video Settings menu): nodes split when the camera is closer than this many node
+    // widths. Shared by every PlanetLod (the title showcase and the played world).
+    static void setSplitFactor(double f) { splitFactor_.store(f, std::memory_order_relaxed); }
     bool idle() const { return inFlight_ == 0 && requests_.empty() && toUpload_.empty(); }
 
     // Worker mesh-build times since the last call, by level (index planet::kMaxLevel + 1 = all levels).
@@ -127,6 +130,8 @@ private:
     size_t horizonCulled_ = 0;
     std::vector<DrawCmd>* waterDraws_ = nullptr;
     std::vector<NodeKey> requests_;
+    std::vector<std::pair<double, NodeKey>> sortedRequests_;  // submitJobs scratch
+    static std::atomic<double> splitFactor_;
     std::vector<NodeKey> drawList_;
     size_t drawnCount_ = 0;
     UpdateTimings updateTimings_;

@@ -30,7 +30,6 @@ constexpr double kOrbitPeriod = 7200.0;  // seconds per orbit (SkyBodies.cpp has
 constexpr double kSpinPeriod = 1200.0;   // seconds per day
 constexpr double kAxialTilt = 0.41;      // ~23.5 degrees
 constexpr float kNearPlane = 0.05f;
-constexpr float kFovY = 1.2217305f;  // 70 degrees
 
 const glm::vec3 kSunLight{1.0f, 0.95f, 0.88f};
 const glm::vec3 kDaySky{0.30f, 0.52f, 0.95f};  // linear
@@ -202,22 +201,34 @@ App::App()
     if (std::getenv("WORLDTHING_SCREENSHOTS") || std::getenv("WORLDTHING_BENCH")) {
         settings_ = Settings{};
         persistSettings_ = false;
+        // Debug: WORLDTHING_PRESET=low|medium|high|ultra measures a graphics preset (default: high).
+        if (const char* preset = std::getenv("WORLDTHING_PRESET")) {
+            const std::string p = preset;
+            const GraphicsPreset g = p == "low" ? GraphicsPreset::Low : p == "medium" ? GraphicsPreset::Medium
+                                   : p == "ultra" ? GraphicsPreset::Ultra : GraphicsPreset::High;
+            settings_.video = applyPreset(settings_.video, g);
+        }
     } else {
         glfwSetWindowSize(window_.handle, settings_.windowWidth, settings_.windowHeight);
         if (settings_.display != DisplayMode::Windowed) applyDisplayMode(settings_.display);
     }
     gui_.setDisplayMode(displayMode_);
+    gui_.setWeather(static_cast<int>(weather_.override()));
     setGuiScalePreference(settings_.guiScale);
+    applyVideoSettings(settings_.video, true);
 
     if (directPlay) {
         // Screenshot runs leave the mouse alone, so a stray mouse movement cannot turn the camera between shots.
         setMouseCaptured(screenshots_.empty());
-        // Debug (WORLDTHING_SCREEN=pause|options|controls|items): open a menu at start, for screenshots.
+        // Debug (WORLDTHING_SCREEN=pause|options|video|controls|items): open a menu at start, for screenshots.
         if (screenEnv) {
             const Gui::Screen s = screenName == "pause" ? Gui::Screen::Pause : screenName == "options" ? Gui::Screen::Options
+                                : screenName == "video" ? Gui::Screen::VideoSettings
                                 : screenName == "controls" ? Gui::Screen::Controls : screenName == "items" ? Gui::Screen::Inventory
                                                                                       : Gui::Screen::None;
-            if (s == Gui::Screen::Options || s == Gui::Screen::Controls) gui_.open(Gui::Screen::Pause);
+            if (s == Gui::Screen::Options || s == Gui::Screen::Controls || s == Gui::Screen::VideoSettings)
+                gui_.open(Gui::Screen::Pause);
+            if (s == Gui::Screen::VideoSettings) gui_.open(Gui::Screen::Options);
             gui_.open(s);
             applyDebugCursor();
         }
@@ -360,7 +371,12 @@ void App::enterWorld(std::unique_ptr<World> world) {
     for (CascadeCache& c : cascadeCache_) c.valid = false;
     precipOcclusion_ = {};
     havePrev_ = false;
+    const Weather::Override weatherOverride = weather_.override();  // the menu's choice outlives the world
     weather_ = Weather();
+    if (weatherOverride != Weather::Override::None) weather_.setOverride(weatherOverride);
+    weatherSystems_ = std::make_unique<WeatherSystems>(world_->info.seed);
+    lightning_ = std::make_unique<Lightning>(world_->info.seed);
+    fogBaseValid_ = false;
     weatherTime_ = time_;
     autosaveTimer_ = 0.0;
     gui_.setWorldSaved(world_->saved());
@@ -932,6 +948,8 @@ void App::updateBench(double dt) {
     benchCull_[3] += rt.occlusionPass ? 1.0 : 0.0;
     benchTriangles_[0] += static_cast<double>(rt.opaqueTriangles);
     benchTriangles_[1] += static_cast<double>(rt.shadowTriangles);
+    benchDraws_[2] += rt.waterDraws;
+    benchTriangles_[2] += static_cast<double>(rt.waterTriangles);
     benchNodesDrawnMax_ = std::max(benchNodesDrawnMax_, lod().drawnNodes());
     const PlanetLod::BuildStats b = lod().takeBuildStats();
     for (int l = 0; l < planet::kMaxLevel + 2; ++l) {
@@ -973,9 +991,10 @@ void App::printBenchReport() const {
                 benchGpu_[2] / n, benchGpu_[3] / n, benchGpu_[4] / n, benchGpu_[5] / n, benchGpu_[6] / n,
                 benchGpu_[7] / n, benchGpu_[8] / n, benchGpu_[9] / n, benchNodesDrawn_ / n, benchNodesDrawnMax_,
                 benchBuilds_.count[all], benchBuilds_.avgMs(0), benchBuilds_.avgMs(all));
-    std::printf("BENCH draws/frame: opaque %.0f (%.2f M tris)  shadow %.0f (%.2f M tris) | jobs skipped %u, "
-                "built but discarded %u\n",
+    std::printf("BENCH draws/frame: opaque %.0f (%.2f M tris)  shadow %.0f (%.2f M tris)  water %.0f (%.2f M tris) | "
+                "jobs skipped %u, built but discarded %u\n",
                 benchDraws_[0] / n, benchTriangles_[0] / n * 1e-6, benchDraws_[1] / n, benchTriangles_[1] / n * 1e-6,
+                benchDraws_[2] / n, benchTriangles_[2] / n * 1e-6,
                 benchBuilds_.skipped, benchBuilds_.discarded);
     std::printf("BENCH cull/frame: clusters tested %.0f, occluded %.0f (occlusion pass in %.0f%% of frames) | nodes "
                 "behind the horizon %.0f\n",
@@ -1003,7 +1022,8 @@ void App::render() {
     const glm::mat4 view = glm::lookAt(glm::vec3(0.0f), visualDir, glm::vec3(up)) * glm::mat4(glm::mat3(W));
     const VkExtent2D extent = swapchain_.extent;
     const float aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
-    const glm::mat4 proj = infinitePerspective(kFovY, aspect, kNearPlane);
+    const float fovY = glm::radians(static_cast<float>(settings_.video.fov));
+    const glm::mat4 proj = infinitePerspective(fovY, aspect, kNearPlane);
 
     draws_.clear();
     waterDraws_.clear();
@@ -1029,7 +1049,8 @@ void App::render() {
                                 sky.moonTint * moonFade;
     const bool moonKey = sunElevation < -0.05f;
     const bool keyUp = moonKey ? moonElevation > -0.05f && moonIllum.b > 0.002f : true;
-    if (std::getenv("WORLDTHING_SKY_DEBUG") && frameCounter_ % 120 == 0)
+    static const bool skyDebug = std::getenv("WORLDTHING_SKY_DEBUG") != nullptr;
+    if (skyDebug && frameCounter_ % 120 == 0)
         std::fprintf(stderr, "SKY sunElev %.3f moonElev %.3f frac %.3f illum %.4f key %s sunVis %.3f\n", sunElevation,
                      moonElevation, sky.moonFraction, moonIllum.b, moonKey ? "moon" : "sun", sky.sunVisible);
 
@@ -1038,7 +1059,7 @@ void App::render() {
     static const bool cloudsDisabled = std::getenv("WORLDTHING_NO_CLOUDS") != nullptr;
     // Distant face-detail fade (mesh.frag): temporarily off by default, WORLDTHING_DETAIL_FADE=1 turns it on.
     static const bool detailFadeEnabled = std::getenv("WORLDTHING_DETAIL_FADE") != nullptr;
-    const bool shadows = !shadowsDisabled && keyUp && altitude < 5000.0f;
+    const bool shadows = !shadowsDisabled && settings_.video.shadows > 0 && keyUp && altitude < 5000.0f;
     if (moonKey != keyLightIsMoon_) {  // the cascades hold the other light's view: redraw them all
         for (CascadeCache& c : cascadeCache_) c.valid = false;
         keyLightIsMoon_ = moonKey;
@@ -1047,7 +1068,8 @@ void App::render() {
     CascadeSet cascades;
     std::array<bool, kShadowCascades> renderCascade{};
     if (shadows) {
-        cascades = computeCascades(cam, rigidView, kFovY, aspect, keyDir, renderer_.depthClampEnabled());
+        cascades = computeCascades(cam, rigidView, fovY, aspect, keyDir, renderer_.depthClampEnabled(),
+                                   renderer_.shadowMapSize(), static_cast<float>(settings_.video.shadowDistance));
         // Cascade 0 every frame, 1 every other frame, 2 and 3 every fourth frame, staggered so each frame
         // renders about the same amount. The far cascades change little from frame to frame.
         const uint32_t f = frameCounter_;
@@ -1104,7 +1126,8 @@ void App::render() {
     waterUniforms.params.z = underwater ? static_cast<float>(depthBelowSurface) : 0.0f;
     waterUniforms.extra.y = underwater && caveWater ? 0.0f : 1.0f;
 
-    // Clouds drift as one field: the whole layer turns slowly about a fixed axis.
+    // Clouds ride the zonal wind bands (WeatherSystems); on top of that the whole cell field turns slowly about a
+    // fixed axis, so the cells keep changing shape as they go.
     const double cloudRadius = planet::kRadius + 0.5 * (atmo::kCloudBase + atmo::kCloudTop);
     const glm::dmat3 wind(glm::rotate(glm::dmat4(1.0), time_ * atmo::kWindSpeed / cloudRadius,
                                       glm::normalize(glm::dvec3(0.25, 1.0, 0.15))));
@@ -1118,18 +1141,31 @@ void App::render() {
         static_cast<float>(std::cos(std::asin(SkyBodies::kSunRadius / glm::length(sunLocal - cam))));
     static const bool bloomDisabled = std::getenv("WORLDTHING_NO_BLOOM") != nullptr;
 
-    // Weather: the fronts drift about their own axis, much slower than the cloud cells, and evolve as they go.
-    weather_.update(time_ - weatherTime_, renderer_.weatherProbe());
+    // Weather: the probe around the camera, the wind bands and storms, lightning.
+    const double weatherDt = time_ - weatherTime_;
+    const WeatherProbe& probe = renderer_.weatherProbe();
+    weather_.update(weatherDt, probe);
     weatherTime_ = time_;
-    if (std::getenv("WORLDTHING_WEATHER_DEBUG") && frameCounter_ % 120 == 0) {
-        const glm::vec4 w = weather_.local();
-        std::fprintf(stderr, "WEATHER cover %.2f precip %.2f snow %.2f type %.2f | sin(decl) %.2f\n", w.x, w.y, w.z, w.w,
-                     glm::normalize(sunLocal).y);
-    }
-    const glm::dmat3 fronts(glm::rotate(glm::dmat4(1.0), time_ * atmo::kFrontSpeed / cloudRadius,
-                                        glm::normalize(glm::dvec3(0.6, 1.0, -0.35))));
-    auto frontRow = [&](int r) { return glm::vec4(float(fronts[0][r]), float(fronts[1][r]), float(fronts[2][r]), 0.0f); };
     const float sinDeclination = static_cast<float>(glm::normalize(sunLocal).y);  // the spin axis is +y
+    weatherSystems_->update(weatherDt, sinDeclination, terrain().worldMap(), glm::normalize(cam),
+                            weather_.override() == Weather::Override::Hurricane);
+    lightning_->update(weatherDt, probe, cam, terrain());
+    // Debug: WORLDTHING_LIGHTNING_TEST=<blocks> strikes the ground that far ahead of the camera every 1.5 s.
+    static const char* lightningTest = std::getenv("WORLDTHING_LIGHTNING_TEST");
+    if (lightningTest && std::fmod(time_, 1.5) < std::fmod(time_ - weatherDt, 1.5)) {
+        const glm::dvec3 ahead = player().cameraDir() - up * glm::dot(player().cameraDir(), up);
+        if (glm::length(ahead) > 1e-6)
+            lightning_->strikeAt(glm::normalize(cam + glm::normalize(ahead) * std::atof(lightningTest)), terrain(), true);
+    }
+    static const bool weatherDebug = std::getenv("WORLDTHING_WEATHER_DEBUG") != nullptr;
+    if (weatherDebug && frameCounter_ % 120 == 0) {
+        const glm::vec4 w = weather_.local();
+        const glm::vec4 w2 = weather_.local2();
+        std::fprintf(stderr,
+                     "WEATHER cover %.2f precip %.2f snow %.2f type %.2f | fog %.2f wind %.2f overhead %.2f cirrus %.2f "
+                     "| sin(decl) %.2f\n",
+                     w.x, w.y, w.z, w.w, w2.x, w2.y, w2.z, w2.w, glm::normalize(sunLocal).y);
+    }
 
     FrameUniforms uniforms{
         .view = view,
@@ -1152,10 +1188,11 @@ void App::render() {
         .cloudShell = glm::vec4(atmo::kCloudBase, atmo::kCloudTop, atmo::kCloudCoverage, atmo::kCloudExtinction),
         .windRow = {row(0), row(1), row(2)},
         .cloudParams = glm::vec4(static_cast<float>(std::fmod(time_ * 0.004, 64.0)), atmo::kCloudDetailScale,
-                                 atmo::kCloudShadowStrength, cloudsDisabled ? 0.0f : 1.0f),
+                                 atmo::kCloudShadowStrength,
+                                 cloudsDisabled ? 0.0f : static_cast<float>(settings_.video.clouds)),  // 0 off, 1 fast, 2 fancy
         .misc = glm::vec4(glm::mix(atmo::kNightExposure, atmo::kDayExposure, day), float(frameCounter_++ % 4096),
                           shadows ? 1.0f : 0.0f, day),
-        .detail = glm::vec4(detailFadeEnabled ? 1.0f : 0.0f, 0.0f, bloomDisabled ? 0.0f : atmo::kBloomStrength,
+        .detail = glm::vec4(detailFadeEnabled ? 1.0f : 0.0f, 0.0f, bloomDisabled || !settings_.video.bloom ? 0.0f : atmo::kBloomStrength,
                             atmo::kBloomThreshold),
         .torchLights = {},  // gatherTorchLights
         .celestialRow = {glm::vec4(glm::row(sky.celestialFromLocal, 0), 0.0f),
@@ -1176,14 +1213,34 @@ void App::render() {
         .prevViewProj = glm::mat4(1.0f),  // set below
         .taa = {},
         .prevCamDelta = {},
-        .weatherRow = {frontRow(0), frontRow(1), frontRow(2)},
+        .frontBands = {},  // WeatherSystems::fill
         .weatherParams = glm::vec4(static_cast<float>(std::fmod(time_ * atmo::kWeatherEvolve, 1000.0)), sinDeclination,
-                                   static_cast<float>(weather_.override()), 1.0f + float(frameCounter_ % 6)),
+                                   static_cast<float>(weather_.shaderMode()), 1.0f + float(frameCounter_ % 6)),
         .weatherLocal = weather_.local(),
         .precipVP = glm::mat4(1.0f),  // set below
         .precipBox = {},
         .precipParams = {},
+        .cloudBands = {},
+        .bandEdges = {},
+        .cyclones = {},
+        .cycloneShape = {},
+        .weatherLocal2 = weather_.local2(),
+        .weatherExtra = {},
+        .precipWind = {},
+        .lightning = {},
+        .lightningAmbient = {},
+        .bolts = {},
     };
+    weatherSystems_->fill(uniforms);
+    lightning_->fill(uniforms, cam);
+    if (weatherDebug && frameCounter_ % 120 == 1) {
+        for (int i = 0; i < static_cast<int>(uniforms.weatherExtra.z); ++i) {
+            const glm::vec4 c = uniforms.cyclones[i], s = uniforms.cycloneShape[i];
+            std::fprintf(stderr, "CYCLONE %d lat %.1f strength %+.2f radius %.0f %s, %.1f deg from camera\n", i,
+                         glm::degrees(std::asin(c.y)), c.w, s.x * (planet::kRadius + 1850.0), s.z > 0.5f ? "tropical" : "extratropical",
+                         glm::degrees(std::acos(std::clamp(glm::dot(glm::vec3(c), glm::vec3(glm::normalize(cam))), -1.0f, 1.0f))));
+        }
+    }
     int meteorCount = 0;
     for (const SkyBodies::Meteor& m : sky_.meteors()) {
         if (!m.alive || meteorCount >= kMaxMeteorDraws) continue;
@@ -1235,15 +1292,51 @@ void App::render() {
     prevUnderwater_ = underwater;
     havePrev_ = true;
 
-    // Precipitation: particle counts for the local rate, and the top-down occlusion map (roofs, caves).
-    const glm::vec4 local = weather_.local();
+    // Precipitation: nothing falls above the cloud it comes from (flying up through the rain, above the clouds, in
+    // orbit). The probe already only reports it under a cloud cell.
+    glm::vec4 local = weather_.local();
+    const float rainBase = Weather::rainCloudBase(local.w, local.y);
+    local.y *= 1.0f - smoothstep(rainBase - 60.0f, rainBase, altitude);
+    uniforms.weatherLocal.y = local.y;
+    // Wind at the camera: the bands and storms, at least as strong as the weather's storminess says, gusting.
+    const glm::vec4 local2 = weather_.local2();
+    glm::dvec3 surfaceWind = weatherSystems_->windAt(glm::normalize(cam));
+    {
+        const double target = local2.y * 18.0;
+        const double speed = glm::length(surfaceWind);
+        if (speed > 1e-3 && speed < target) surfaceWind *= target / speed;
+        const double gust = 1.0 + 0.25 * local2.y * (std::sin(time_ * 0.9) * 0.6 + std::sin(time_ * 2.3 + 1.7) * 0.4);
+        surfaceWind *= gust;
+    }
+    // Lattice velocity (waterBasis holds the gradients of lattice u, v), integrated into the particles' drift.
+    const glm::vec2 windLattice(static_cast<float>(glm::dot(surfaceWind, glm::dvec3(glm::vec3(waterUniforms.basisU)))),
+                                static_cast<float>(glm::dot(surfaceWind, glm::dvec3(glm::vec3(waterUniforms.basisV)))));
+    precipDrift_ = glm::mod(precipDrift_ + glm::dvec2(windLattice) * std::clamp(weatherDt, 0.0, 0.25), glm::dvec2(64.0));
+    uniforms.precipWind = glm::vec4(glm::vec2(precipDrift_), windLattice);
+    // Blizzard: snowing hard in a strong wind.
+    uniforms.weatherExtra.x = local.z * smoothstep(0.45f, 0.8f, local2.y) * smoothstep(0.15f, 0.5f, local.y);
+    // Fog lies on the ground: its base follows the ground under the camera (smoothed), a little below it.
+    {
+        const planet::LatticePos lp = planet::worldToLattice(cam);
+        const double ground = std::max(terrain().columnHeight(lp.face, static_cast<int>(std::floor(lp.u)),
+                                                              static_cast<int>(std::floor(lp.v))),
+                                       planet::kSeaLevel);
+        if (!fogBaseValid_) fogBase_ = ground;
+        fogBase_ += (ground - fogBase_) * (1.0 - std::exp(-std::clamp(weatherDt, 0.0, 1.0) / 2.0));
+        fogBaseValid_ = true;
+        uniforms.weatherExtra.y = static_cast<float>(fogBase_ - 12.0);
+        // Far above it (and in orbit) the fog is a thin layer far below: not worth the pass.
+        if (altitude > fogBase_ + 3000.0) uniforms.weatherLocal2.x = 0.0f;
+    }
+
+    // Particle counts for the local rate, and the top-down occlusion map (roofs, caves).
     const bool precipitating = !underwater && local.y > 0.003f;
     bool renderPrecipOcclusion = false;
     precipCasters_.clear();
     if (precipitating) {
-        const float share = std::clamp(local.y * 1.5f + 0.1f, 0.0f, 1.0f);
+        const float share = std::clamp(local.y * 1.5f + 0.1f, 0.0f, 1.0f) * (settings_.video.particles == 0 ? 0.35f : 1.0f);
         uniforms.precipParams = glm::vec4(std::ceil(Renderer::kPrecipInner * share), std::ceil(Renderer::kPrecipOuter * share),
-                                          local.y, 0.0f);
+                                          local.y, std::ceil(Renderer::kPrecipSplashes * share));
         // The box anchor: the camera's lattice (u, v) (the water uniforms' wrapped values) and altitude.
         uniforms.precipBox = glm::vec4(std::fmod(waterUniforms.basisU.w, 64.0f), std::fmod(waterUniforms.basisV.w, 64.0f),
                                        altitude, 1.0f);
@@ -1278,7 +1371,7 @@ void App::render() {
 
     const auto renderStart = std::chrono::steady_clock::now();
     FrameDrawLists lists{terrainDraws_, {}, draws_, waterDraws_, {}, renderCascade, uiVertices_, precipCasters_,
-                         renderPrecipOcclusion};
+                         renderPrecipOcclusion, shadows ? glm::vec3(keyDir) : glm::vec3(0.0f)};
     for (int i = 0; i < kShadowCascades; ++i) {
         lists.shadow[i] = shadowDraws_[i];
         lists.terrainShadow[i] = terrainShadowDraws_[i];
@@ -1390,6 +1483,25 @@ void App::applyDisplayMode(DisplayMode mode) {
     framebufferResized_ = true;
 }
 
+// Applies settings_.video, rebuilding only what changed from old (everything, with force). The cheap ones (FOV,
+// shadow distance, clouds, bloom, particles) are read straight from settings_.video every frame.
+void App::applyVideoSettings(const VideoSettings& old, bool force) {
+    const VideoSettings& v = settings_.video;
+    gui_.setVideoSettings(v);
+    PlanetLod::setSplitFactor(v.lodSplitFactor());
+    if (force || v.vsync != old.vsync) {
+        swapchain_.vsync = v.vsync;
+        if (!force || !v.vsync) framebufferResized_ = true;  // recreate the swapchain with the new present mode
+    }
+    if (v.shadows > 0 && (force || v.shadowMapSize() != renderer_.shadowMapSize())) {
+        renderer_.setShadowMapSize(v.shadowMapSize());
+        for (CascadeCache& c : cascadeCache_) c.valid = false;  // the new map holds nothing yet
+    }
+    if (v.shadowDistance != old.shadowDistance || v.fov != old.fov)
+        for (CascadeCache& c : cascadeCache_) c.valid = false;  // cached cascades were fitted to the old values
+    if (force || v.antiAliasing != old.antiAliasing) renderer_.setAntiAliasing(v.antiAliasing);
+}
+
 void App::recreateSwapchain() {
     VkExtent2D extent = window_.framebufferExtent();
     while (extent.width == 0 || extent.height == 0) {  // minimized: wait until visible again
@@ -1419,7 +1531,10 @@ void App::setScreen(Gui::Screen screen) {
 }
 
 void App::applyGuiActions() {
-    for (const Gui::Action& a : guiActions_) {
+    // Handling one can queue more (setScreen moves the GUI cursor): those wait for the next call.
+    std::vector<Gui::Action> actions;
+    actions.swap(guiActions_);
+    for (const Gui::Action& a : actions) {
         switch (a.kind) {
             case Gui::Action::Kind::Resume:
                 if (mode_ == Mode::Playing) setScreen(Gui::Screen::None);
@@ -1455,12 +1570,20 @@ void App::applyGuiActions() {
                 if (persistSettings_) settings::save(settings_);
                 break;
             case Gui::Action::Kind::SetDisplayMode: applyDisplayMode(static_cast<DisplayMode>(a.slot)); break;
+            case Gui::Action::Kind::SetWeather: weather_.setOverride(static_cast<Weather::Override>(a.slot)); break;
+            case Gui::Action::Kind::SetVideo: {
+                const VideoSettings old = settings_.video;
+                settings_.video = a.video;
+                applyVideoSettings(old, false);
+                if (persistSettings_) settings::save(settings_);
+                break;
+            }
             case Gui::Action::Kind::SetHotbar:  // the scripts own the hotbar: they decide what the pick does
                 events_.push_back({WtEventHotbarSet, static_cast<int32_t>(a.block), GLFW_PRESS, a.slot});
                 break;
         }
     }
-    guiActions_.clear();
+    
 }
 
 // GLFW reports the cursor in window coordinates; the GUI is laid out in framebuffer pixels (they differ on
@@ -1469,7 +1592,7 @@ void App::updateGuiCursor(double windowX, double windowY) {
     int ww = 0, wh = 0, fw = 0, fh = 0;
     glfwGetWindowSize(window_.handle, &ww, &wh);
     glfwGetFramebufferSize(window_.handle, &fw, &fh);
-    gui_.cursor(ww > 0 ? windowX * fw / ww : windowX, wh > 0 ? windowY * fh / wh : windowY);
+    gui_.cursor(ww > 0 ? windowX * fw / ww : windowX, wh > 0 ? windowY * fh / wh : windowY, &guiActions_);
 }
 
 // --- Input callbacks ----------------------------------------------------------
@@ -1501,7 +1624,10 @@ void App::onCursorPos(GLFWwindow* window, double x, double y) {
     app->firstMouse_ = false;
     app->lastCursorX_ = x;
     app->lastCursorY_ = y;
-    if (app->gui_.isOpen()) app->updateGuiCursor(x, y);
+    if (app->gui_.isOpen()) {
+        app->updateGuiCursor(x, y);
+        app->applyGuiActions();  // a dragged video slider applies live
+    }
 }
 
 void App::onScroll(GLFWwindow* window, double, double dy) {

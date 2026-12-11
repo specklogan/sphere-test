@@ -2,9 +2,11 @@
 
 #include "Hud.h"
 #include "Mesh.h"
+#include "Settings.h"
 #include "Shadows.h"
 #include "Swapchain.h"
 #include "Water.h"
+#include "Weather.h"
 
 #include <glm/glm.hpp>
 
@@ -19,6 +21,9 @@
 inline constexpr int kMaxTorchLights = 32;
 // Meteors drawn at once (must match meteors in common.glsl and SkyBodies::kMaxMeteors).
 inline constexpr int kMaxMeteorDraws = 4;
+// Storm systems and lightning bolt segments in the uniforms (must match cyclones and bolts in common.glsl).
+inline constexpr int kMaxCyclones = 8;
+inline constexpr int kMaxBoltSegments = 96;
 
 // Matches FrameUniforms in the shaders (std140). All positions are camera-relative, planet-local.
 struct FrameUniforms {
@@ -69,14 +74,26 @@ struct FrameUniforms {
     glm::vec4 prevCamDelta;   // xyz = camera now - camera last frame, w = cloud history valid
 
     // Weather (Weather.h, shaders/weather.comp).
-    glm::vec4 weatherRow[3];  // planet-local -> weather-system frame (the fronts' drift), by rows
+    glm::vec4 frontBands[3];  // (cos, sin) of each zonal band's eastward turn for the fronts (WeatherSystems)
     glm::vec4 weatherParams;  // x = front evolution offset, y = sin(sun declination), z = Weather::Override, w = 1 + cube face to recompute (7: all)
     glm::vec4 weatherLocal;   // smoothed at the camera: x = coverage, y = precipitation, z = snow fraction, w = cloud type
 
     // Precipitation (precip.vert, rain_haze.frag).
     glm::mat4 precipVP;       // camera-relative -> roof/cave occlusion map clip space (top-down orthographic)
     glm::vec4 precipBox;      // xy = camera's lattice (u, v) mod 64, z = camera altitude, w = occlusion map valid
-    glm::vec4 precipParams;   // x = inner particles drawn, y = outer particles drawn, z = rate drawn for, w = unused
+    glm::vec4 precipParams;   // x = inner particles drawn, y = outer particles drawn, z = rate drawn for, w = splashes drawn
+
+    // Weather systems (WeatherSystems.h) and lightning (Lightning.h); common.glsl documents each field.
+    glm::vec4 cloudBands[3];
+    glm::vec4 bandEdges;
+    glm::vec4 cyclones[kMaxCyclones];
+    glm::vec4 cycloneShape[kMaxCyclones];
+    glm::vec4 weatherLocal2;
+    glm::vec4 weatherExtra;
+    glm::vec4 precipWind;
+    glm::vec4 lightning;
+    glm::vec4 lightningAmbient;
+    glm::vec4 bolts[2 * kMaxBoltSegments];
 };
 static_assert(sizeof(water::WaterUniforms) % 16 == 0);
 static_assert(offsetof(FrameUniforms, cascadeVP) % 16 == 0);
@@ -117,6 +134,9 @@ struct FrameDrawLists {
     // Precipitation: the terrain drawn into the top-down occlusion map (uniforms.precipVP) when it is refreshed.
     std::span<const TerrainHandle> precipCasters;
     bool renderPrecipOcclusion = false;
+    // Towards the shadow-casting light (planet frame): solid clusters facing wholly away from it are not drawn
+    // into the cascades (the faces towards the light are always nearer). Zero: draw everything.
+    glm::vec3 shadowLightDir{0.0f};
 };
 
 // Per-frame timings, in milliseconds. GPU values lag a couple of frames (read once the frame's fence signals)
@@ -130,6 +150,8 @@ struct FrameTimings {
     // terrain part of the opaque counts comes back from the GPU a couple of frames late.
     uint32_t opaqueDraws = 0, shadowDraws = 0;
     uint64_t opaqueTriangles = 0, shadowTriangles = 0;
+    uint32_t waterDraws = 0;
+    uint64_t waterTriangles = 0;
     uint32_t terrainClustersTested = 0;    // clusters of the candidate nodes the GPU culled
     uint32_t terrainClustersOccluded = 0;  // of those, hidden behind the depth pyramid
     bool occlusionPass = false;            // this frame ran the occlusion pass (Renderer: when it pays)
@@ -143,7 +165,7 @@ class Renderer {
 public:
     static constexpr uint32_t kMaxUiVertices = 65536;
     // Rain and snow particles (precip.vert): the inner, denser box and the outer one.
-    static constexpr uint32_t kPrecipInner = 6000, kPrecipOuter = 8000;
+    static constexpr uint32_t kPrecipInner = 10000, kPrecipOuter = 14000, kPrecipSplashes = 2000;
     static constexpr uint32_t kPrecipOcclusionSize = 512;  // texels of the top-down occlusion map
 
     Renderer(VulkanContext& ctx, Swapchain& swapchain);
@@ -172,12 +194,18 @@ public:
     void onSwapchainRecreated();
 
     const FrameTimings& timings() const { return timings_; }
-    // Anti-aliasing (WORLDTHING_AA = taa | msaa | off, default taa): with TAA, App jitters the projection.
+    // Anti-aliasing (the Video Settings menu; WORLDTHING_AA = taa | msaa | off overrides it): with TAA, App
+    // jitters the projection.
     bool taaEnabled() const { return taaEnabled_; }
+    // Video settings that rebuild GPU resources. Each waits for the device to go idle, so call them between
+    // frames, and only on a change (they do nothing when the value is already in effect).
+    void setAntiAliasing(AntiAliasing mode);  // rebuilds the pipelines and the screen-sized images
+    void setShadowMapSize(uint32_t size);     // texels per cascade edge; recreates the shadow map
+    uint32_t shadowMapSize() const { return shadowMapSize_; }
     // Weather: the static climate cubemap (Weather::buildClimateCube, uploaded once), and the weather at the
     // camera read back from the GPU (w < 0 until the first reading arrives).
     void setClimate(const std::vector<uint8_t>& texels);
-    glm::vec4 weatherProbe() const { return weatherProbe_; }
+    const WeatherProbe& weatherProbe() const { return weatherProbe_; }
     bool depthClampEnabled() const { return ctx_.depthClamp; }
 
     // Debug: saves the next rendered frame to a binary PPM file (only the game's own image).
@@ -208,7 +236,11 @@ private:
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     };
     Image createImage(const ImageDesc& desc);
-    void chooseMsaaSamples();
+    void chooseMsaaSamples(AntiAliasing mode);
+    void createShadowMap();
+    void destroyShadowMap();
+    void destroyPipelines();
+    void savePipelineCache();
     void destroyImage(Image& image);
 
     struct GpuMesh {
@@ -327,10 +359,17 @@ private:
     static constexpr uint32_t kHizMaxLevels = 16;
     static constexpr uint32_t kMaxShadowDraws = 8192;    // per cascade
     static constexpr VkDeviceSize kTerrainNodeBytes = 96;
+    // The shadow range's clusters, for the light-facing test in writeTerrainFrameData.
+    struct ShadowCluster {
+        uint32_t first, count;
+        glm::vec3 axis;
+        float cullBelow;  // skip when dot(axis, towards light) < this (-2: never, e.g. see-through leaves)
+    };
     struct TerrainNode {
         Buffer buffer;  // corners, clusters, faces
         uint32_t shadowFirst = 0, shadowCount = 0;
         uint32_t faceCount = 0, clusterCount = 0;
+        std::vector<ShadowCluster> shadowClusters;
     };
     void createTerrainResources();
     void destroyTerrainResources();
@@ -406,7 +445,8 @@ private:
             cloudsReconstruct;
     } compute_{};
     VkPipeline precipPipeline_ = VK_NULL_HANDLE;  // rain and snow particles (after TAA)
-    VkPipeline hazePipeline_ = VK_NULL_HANDLE;    // rain haze (fullscreen)
+    VkPipeline hazePipeline_ = VK_NULL_HANDLE;    // rain, snow and fog haze (fullscreen)
+    VkPipeline boltPipeline_ = VK_NULL_HANDLE;    // lightning bolts (after TAA, additive)
     Image precipOcclusion_;  // top-down depth (D32) of what rain and snow land on (precipVP)
     void recordPrecipOcclusion(VkCommandBuffer cmd, const FrameUniforms& uniforms, VkDescriptorSet set);
     void recordPrecipitation(VkCommandBuffer cmd, const FrameUniforms& uniforms, VkRenderingInfo rendering,
@@ -417,11 +457,14 @@ private:
     VkFormat hdrFormat_ = VK_FORMAT_R16G16B16A16_SFLOAT;
     Image transmittance_, multiScatter_, irradiance_, skyView_, skyViewMoon_, apScatter_, apTransmit_;
     Image coverage_, detail_;
-    Image climate_, weather_;  // cubemaps: static climate (uploaded), weather (weather.comp, planet frame)
-    glm::vec4 weatherProbe_{-1.0f};
+    Image climate_, weather_, weather2_;  // cubemaps: static climate (uploaded), weather (weather.comp, planet frame)
+    WeatherProbe weatherProbe_{};
     bool weatherReady_ = false;   // the weather cube has been computed at least once
     bool cloudsRanLast_ = false;  // last frame marched the clouds (else their history is stale)
     Image shadowMap_;
+    uint32_t shadowMapSize_ = kShadowMapSize;
+    AntiAliasing antiAliasing_ = AntiAliasing::Taa;
+    VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;  // kept on disk between runs (faster startup and AA changes)
     Image blockTextures_;  // 2D array, one layer per BlockTex
     std::array<VkImageView, kShadowCascades> shadowLayerViews_{};
     // Screen-sized. cloudColor_ / cloudDepth_ hold the clouds marched this frame (a quarter of the half-res

@@ -9,7 +9,7 @@
 #include <vector>
 
 // Full-screen menus drawn with the HUD's pixel-art builder.
-// - In game: the pause menu, the (placeholder) options and controls screens, the creative item selection.
+// - In game: the pause menu, the options, video settings and controls screens, the creative item selection.
 // - Front end: the title screen (over the live showcase world), the world list, Create World, Edit World, the
 //   delete confirmation and the loading screen.
 // Layout, hover, clicks and text entry live here, as do the save-folder chores the list does by itself (listing,
@@ -18,28 +18,34 @@
 class Gui {
 public:
     enum class Screen {
-        None, Pause, Options, Controls, Inventory,
+        None, Pause, Options, VideoSettings, Controls, Inventory,
         Title, WorldList, CreateWorld, EditWorld, DeleteWorld, Loading,
     };
 
     struct Action {
-        enum class Kind { Resume, Quit, SetHotbar, PlayWorld, CreateWorld, QuitToTitle, SetDisplayMode, SetGuiScale } kind;
+        enum class Kind {
+            Resume, Quit, SetHotbar, PlayWorld, CreateWorld, QuitToTitle, SetDisplayMode, SetGuiScale, SetVideo,
+            SetWeather
+        } kind;
         Action(Kind k, Block b = Block::Air, int s = 0) : kind(k), block(b), slot(s) {}
         Block block = Block::Air;  // SetHotbar: the item to put in the slot, Air to only select it
-        int slot = 0;  // SetDisplayMode: the DisplayMode; SetGuiScale: the scale (0 = auto)
+        int slot = 0;  // SetDisplayMode: the DisplayMode; SetGuiScale: the scale (0 = auto); SetWeather: Weather::Override
         std::string folder;                 // PlayWorld
         std::string name, seedText;         // CreateWorld
         GameMode mode = GameMode::Creative;  // CreateWorld
+        VideoSettings video;                 // SetVideo: all of them, one changed
     };
 
     Gui();
 
     Screen screen() const { return screen_; }
+    void setWeather(int override) { weather_ = override; }
     bool isOpen() const { return screen_ != Screen::None; }
     // The pause menu and its sub-screens stop the world; the item selection does not.
     bool pausesGame() const {
         return screen_ == Screen::Pause ||
-               ((screen_ == Screen::Options || screen_ == Screen::Controls) && optionsParent_ == Screen::Pause);
+               ((screen_ == Screen::Options || screen_ == Screen::VideoSettings || screen_ == Screen::Controls) &&
+                optionsParent_ == Screen::Pause);
     }
 
     // Opening the world list re-reads the saves; Create World starts from fresh fields.
@@ -47,7 +53,8 @@ public:
     void close() { open(Screen::None); }
 
     // Input while a screen is open. The cursor is in framebuffer pixels.
-    void cursor(double x, double y);
+    // While a video slider is dragged, cursor moves apply it live: its actions go to out, when given.
+    void cursor(double x, double y, std::vector<Action>* out = nullptr);
     void mouseButton(int button, int action, const HotbarState& hotbar, std::vector<Action>& out);
     void scroll(double dy, std::vector<Action>& out);
     void key(int key, int action, int mods, const HotbarState& hotbar, std::vector<Action>& out);
@@ -58,7 +65,8 @@ public:
 
     // State the menus show.
     void setWorldSaved(bool saved) { worldSaved_ = saved; }
-    void setDisplayMode(DisplayMode m) { displayMode_ = m; }  // the options screen's Display button  // the pause menu: "Save and Quit" or just "Quit"
+    void setDisplayMode(DisplayMode m) { displayMode_ = m; }  // the options screen's Display button
+    void setVideoSettings(const VideoSettings& v) { video_ = v; }  // what the video settings screen shows
     void setLoading(std::string title, std::string detail, float progress);  // progress < 0: no bar
     void setMessage(std::string message) { message_ = std::move(message); }  // shown on the world list (errors)
     void selectWorld(const std::string& folder);  // debug screenshots: the world list's selection
@@ -78,6 +86,8 @@ private:
         kSingleplayer, kQuitGame,
         kPlaySelected, kCreateNew, kEdit, kDelete, kCancel,
         kGameMode, kCreate, kSaveEdit, kConfirmDelete, kDisplayMode, kGuiScale,
+        kVideoSettings, kVideoDone, kPreset, kFov, kRenderDistance, kVsync, kShadows, kShadowDistance, kClouds,
+        kAntiAliasing, kBloom, kParticles, kWeather,
     };
 
     struct TextField {
@@ -112,11 +122,18 @@ private:
     void scrollToSelection();
 
     void drawButton(UiBuilder& b, const Button& button, bool hover);
-    // The GUI Scale slider: steps Auto, 1, 2, ... maxScale_. Dragged or scrolled; applied on release, since the
-    // layout (and the slider under the cursor) moves with the scale.
+    // Sliders step through whole values lo .. hi (sliderRange) and are dragged or scrolled. GUI Scale (Auto, 1, 2,
+    // ... maxScale_) applies on release, since the layout (and the slider under the cursor) moves with the scale;
+    // the video sliders apply live while dragging.
+    static bool isSlider(int id);
+    void sliderRange(int id, int& lo, int& hi) const;
+    int sliderStored(int id) const;  // the setting's current value, in slider steps
+    int sliderShown(int id) const;   // the drag's value while dragging that slider, else the stored one
+    std::string sliderLabel(int id, int v) const;
+    void commitSlider(int id, int v, std::vector<Action>& out);  // emits the action when v differs from stored
     void drawSlider(UiBuilder& b, const Button& slider, bool hover);
     int sliderValueAt(const Button& slider, float x) const;
-    int shownGuiScale() const;  // the value the slider shows: the drag's while dragging, else the preference
+    void emitVideo(const VideoSettings& v, std::vector<Action>& out);  // a SetVideo action, mirrored at once
     const Button* findButton(const std::vector<Button>& list, int id) const;
     void drawInventory(UiBuilder& b, const HotbarState& hotbar);
     void drawField(UiBuilder& b, const TextField& f, bool focused, const char* placeholder);
@@ -129,13 +146,15 @@ private:
     double cursorX_ = 0.0, cursorY_ = 0.0;
     int scale_ = 1;
     int maxScale_ = 1;        // the largest GUI scale that fits the framebuffer
-    bool sliderDrag_ = false;
+    int sliderDrag_ = -1;     // the ButtonId of the slider being dragged, or -1
     int sliderValue_ = 0;     // while dragging
     float virtualW_ = 320.0f, virtualH_ = 240.0f;  // framebuffer size in GUI pixels
     int scrollRow_ = 0;
 
     bool worldSaved_ = true;
     DisplayMode displayMode_ = DisplayMode::Windowed;
+    VideoSettings video_;
+    int weather_ = 0;  // the forced weather (Weather::Override), shown in Video Settings
     std::string splash_;
 
     std::vector<WorldInfo> worlds_;

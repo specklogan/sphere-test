@@ -19,6 +19,7 @@ public:
     VkFormat colorFormat = VK_FORMAT_UNDEFINED;
     static constexpr VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
     VkExtent2D extent{};
+    bool vsync = true;  // the present mode on the next create/recreate (see choosePresentMode)
 
     std::vector<VkImage> images;
     std::vector<VkImageView> imageViews;

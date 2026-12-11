@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -105,6 +106,7 @@ public:
 
         meshCells();
         meshSkirts();
+        mergeTopFaces();
         finishTerrain();
 
         NodeMesh out;
@@ -866,6 +868,90 @@ private:
         // Split along the diagonal that keeps AO gradients symmetric.
         emitCubeFace(cx, cy, dir, layerBottom, layerTop, isLava(b) ? FaceKind::Lava : FaceKind::Cube, tex, cutout,
                      rgb, biome, ao, submerged, far, sky, blockLight, ao[0] + ao[2] < ao[1] + ao[3]);
+    }
+
+    // Greedy meshing of flat ground: neighbouring top faces at the same layer with the same block, colour and
+    // light, and no ambient occlusion, become one face of up to kMaxMerge x kMaxMerge cells (record bits 25-27:
+    // width - 1, bits 28-30: height - 1, in cells; terrain.glsl reads its far corners from the corner table).
+    // Far colours may differ a little (they are per-cell averages); the merged face keeps the first one's.
+    static constexpr int kMaxMerge = 8;
+    void mergeTopFaces() {
+        static const bool disabled = std::getenv("WORLDTHING_NO_GREEDY") != nullptr;  // A/B switch
+        if (disabled) return;
+        constexpr uint32_t kTopDir = 4;
+        auto mergeable = [](const TerrainFace& f) {
+            const uint32_t b = f.w[0];
+            if (((b >> 12) & 7u) != kTopDir || ((b >> 16) & 7u) != uint32_t(FaceKind::Cube) || (b & (1u << 19)))
+                return false;
+            if (((f.w[2] >> 8) & 0xffu) != 0xffu) return false;  // ambient occlusion at some corner
+            auto uniformBytes = [](uint32_t w) { return (w & 0xffu) * 0x01010101u == w; };
+            return uniformBytes(f.w[4]) && uniformBytes(f.w[5]);
+        };
+        auto compatible = [](const TerrainFace& a, const TerrainFace& b) {
+            constexpr uint32_t kPosBits = 0xfffu | (1u << 15);  // cx, cy, the diagonal flip
+            if ((a.w[0] & ~kPosBits) != (b.w[0] & ~kPosBits)) return false;
+            for (int i = 1; i <= 5; ++i)
+                if (a.w[i] != b.w[i]) return false;
+            for (int s = 0; s < 24; s += 8)
+                if (std::abs(int((a.w[6] >> s) & 0xffu) - int((b.w[6] >> s) & 0xffu)) > 6) return false;
+            return true;
+        };
+        // Candidates by (bottom layer, cy, cx); several layers can hold top faces in one column (overhangs).
+        std::vector<std::pair<uint64_t, uint32_t>> cells;
+        for (uint32_t n = 0; n < pending_.size(); ++n) {
+            const TerrainFace& f = pending_[n].face;
+            if (!mergeable(f)) continue;
+            const uint64_t bottom = uint64_t(f.w[1] & 0xffffu);
+            cells.emplace_back((bottom << 32) | (uint64_t((f.w[0] >> 6) & 63u) << 8) | (f.w[0] & 63u), n);
+        }
+        if (cells.size() < 2) return;
+        // A merged face is flat between its far corners while the cells beside it follow the sphere: the gap
+        // (the sagitta, (n s)^2 / 8R for n cells of s blocks) must stay under ~0.1 pixel from the nearest distance
+        // a node of this level is drawn at (~32 s): n^2 s <= ~1450 at the default 70 degree FOV.
+        const double cellBlocks = std::ldexp(1.0, key_.level);
+        const int maxMerge = std::clamp(static_cast<int>(std::sqrt(1450.0 / cellBlocks)), 1, kMaxMerge);
+        if (maxMerge == 1) return;
+        std::sort(cells.begin(), cells.end());
+        auto find = [&](uint64_t key) -> int64_t {
+            const auto it = std::lower_bound(cells.begin(), cells.end(), std::make_pair(key, 0u));
+            return it != cells.end() && it->first == key ? int64_t(it - cells.begin()) : -1;
+        };
+        std::vector<uint8_t> used(cells.size(), 0);
+        std::vector<uint8_t> drop(pending_.size(), 0);
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (used[i]) continue;
+            used[i] = 1;
+            PendingFace& base = pending_[cells[i].second];
+            const uint64_t layerKey = cells[i].first & ~0xffffull;
+            const int cx = int(cells[i].first & 0xffu), cy = int((cells[i].first >> 8) & 0xffu);
+            auto take = [&](int x, int y) -> int64_t {  // index into cells of a compatible, free cell, or -1
+                if (x >= C || y >= C) return -1;
+                const int64_t j = find(layerKey | (uint64_t(y) << 8) | uint64_t(x));
+                return j >= 0 && !used[j] && compatible(base.face, pending_[cells[j].second].face) ? j : -1;
+            };
+            int w = 1, h = 1;
+            while (w < maxMerge && take(cx + w, cy) >= 0) used[take(cx + w, cy)] = 1, ++w;
+            for (; h < maxMerge; ++h) {
+                bool rowOk = true;
+                for (int x = cx; x < cx + w && rowOk; ++x) rowOk = take(x, cy + h) >= 0;
+                if (!rowOk) break;
+                for (int x = cx; x < cx + w; ++x) used[take(x, cy + h)] = 1;
+            }
+            if (w == 1 && h == 1) continue;
+            for (int y = cy; y < cy + h; ++y)
+                for (int x = cx; x < cx + w; ++x) {
+                    if (x == cx && y == cy) continue;
+                    const PendingFace& other = pending_[cells[find(layerKey | (uint64_t(y) << 8) | uint64_t(x))].second];
+                    base.lo = glm::min(base.lo, other.lo);
+                    base.hi = glm::max(base.hi, other.hi);
+                    drop[cells[find(layerKey | (uint64_t(y) << 8) | uint64_t(x))].second] = 1;
+                }
+            base.face.w[0] = (base.face.w[0] & ~(0x3fu << 25)) | (uint32_t(w - 1) << 25) | (uint32_t(h - 1) << 28);
+        }
+        size_t out = 0;
+        for (size_t n = 0; n < pending_.size(); ++n)
+            if (!drop[n]) pending_[out++] = pending_[n];
+        pending_.resize(out);
     }
 
     // Sorts the faces into clusters (by segment, depth band and direction) and fills the corner table.

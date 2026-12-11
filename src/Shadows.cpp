@@ -22,7 +22,7 @@ bool CascadeSet::mayCast(int i, const glm::vec3& sphereCenter, float sphereRadiu
 }
 
 CascadeSet computeCascades(const glm::dvec3& cam, const glm::mat4& view, float fovY, float aspect,
-                           const glm::dvec3& sunDir, bool depthClamp) {
+                           const glm::dvec3& sunDir, bool depthClamp, uint32_t mapSize, float distance) {
     CascadeSet set;
 
     // Light basis. The reference axis only has to be stable from frame to frame.
@@ -45,8 +45,8 @@ CascadeSet computeCascades(const glm::dvec3& cam, const glm::mat4& view, float f
     float prev = 0.0f;
     for (int i = 0; i < kShadowCascades; ++i) {
         const float f = static_cast<float>(i + 1) / kShadowCascades;
-        const float logSplit = kSplitNear * std::pow(kShadowDistance / kSplitNear, f);
-        const float linSplit = kSplitNear + (kShadowDistance - kSplitNear) * f;
+        const float logSplit = kSplitNear * std::pow(distance / kSplitNear, f);
+        const float linSplit = kSplitNear + (distance - kSplitNear) * f;
         const float far = kSplitLambda * logSplit + (1.0f - kSplitLambda) * linSplit;
         const float near = prev;
         prev = far;
@@ -64,7 +64,7 @@ CascadeSet computeCascades(const glm::dvec3& cam, const glm::mat4& view, float f
         radius = std::ceil(radius);  // a fixed texel size between frames
 
         // Snap the centre to whole texels along the light's x and y, in planet-local coordinates.
-        const double texel = 2.0 * radius / kShadowMapSize;
+        const double texel = 2.0 * radius / mapSize;
         const glm::dvec3 worldCenter = cam + glm::dvec3(forward) * static_cast<double>(z);
         const double u = std::floor(glm::dot(worldCenter, lx) / texel) * texel;
         const double v = std::floor(glm::dot(worldCenter, ly) / texel) * texel;

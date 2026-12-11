@@ -9,6 +9,10 @@ file(MAKE_DIRECTORY ${OUT_DIR})
 # Executable, without debug info.
 file(COPY ${EXE} DESTINATION ${OUT_DIR})
 get_filename_component(_exe_name ${EXE} NAME)
+get_filename_component(_exe_dir ${EXE} DIRECTORY)
+if(EXISTS ${_exe_dir}/nethost.dll)  # Windows: nethost is a DLL next to the executable
+    file(COPY ${_exe_dir}/nethost.dll DESTINATION ${OUT_DIR})
+endif()
 if(STRIP)
     execute_process(COMMAND ${STRIP} --strip-unneeded ${OUT_DIR}/${_exe_name} COMMAND_ERROR_IS_FATAL ANY)
 endif()

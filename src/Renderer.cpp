@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -106,7 +108,22 @@ Renderer::Renderer(VulkanContext& ctx, Swapchain& swapchain) : ctx_(ctx), swapch
     vkGetPhysicalDeviceFormatProperties(ctx_.physicalDevice, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &props);
     const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if ((props.optimalTilingFeatures & needed) == needed) hdrFormat_ = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    chooseMsaaSamples();
+    chooseMsaaSamples(antiAliasing_);
+
+    // Pipeline cache from the last run (the driver ignores one from another GPU or driver version).
+    {
+        std::vector<char> data;
+        if (std::ifstream in(settings::path().parent_path() / "pipelines.bin", std::ios::binary); in)
+            data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        VkPipelineCacheCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        info.initialDataSize = data.size();
+        info.pInitialData = data.empty() ? nullptr : data.data();
+        if (vkCreatePipelineCache(ctx_.device, &info, nullptr, &pipelineCache_) != VK_SUCCESS) {
+            info.initialDataSize = 0, info.pInitialData = nullptr;  // a corrupt file: start empty
+            VK_CHECK(vkCreatePipelineCache(ctx_.device, &info, nullptr, &pipelineCache_));
+        }
+    }
 
     createMeshPool();
     createFrames();
@@ -138,27 +155,15 @@ Renderer::~Renderer() {
     vmaDestroyPool(ctx_.allocator, meshPool_);
 
     destroyScreenImages();
-    for (VkImageView v : shadowLayerViews_) vkDestroyImageView(ctx_.device, v, nullptr);
+    destroyShadowMap();
     for (Image* image : {&transmittance_, &multiScatter_, &irradiance_, &skyView_, &skyViewMoon_, &apScatter_,
-                         &apTransmit_, &coverage_, &detail_, &climate_, &weather_, &precipOcclusion_, &shadowMap_,
+                         &apTransmit_, &coverage_, &detail_, &climate_, &weather_, &weather2_, &precipOcclusion_,
                          &blockTextures_})
         destroyImage(*image);
 
-    for (VkPipeline p : {terrainPipeline_, terrainCutoutPipeline_, terrainShadowPipeline_, cullPipeline_,
-                         hizDepthPipeline_, hizReducePipeline_})
-        vkDestroyPipeline(ctx_.device, p, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, cullLayout_, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, hizLayout_, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, terrainShadowLayout_, nullptr);
-    for (VkPipeline p : {pipeline_, waterPipeline_, underwaterPipeline_, skyPipeline_, shadowPipeline_,
-                         compositePipeline_, tonemapPipeline_, uiPipeline_, compute_.transmittance, compute_.multiScatter,
-                         compute_.irradiance, compute_.coverage, compute_.detail, compute_.skyView, compute_.aerial,
-                         compute_.clouds, compute_.bloom, compute_.taa, compute_.shafts,
-                         compute_.weather, compute_.cloudsReconstruct, precipPipeline_, hazePipeline_})
-        vkDestroyPipeline(ctx_.device, p, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, pipelineLayout_, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, computeLayout_, nullptr);
-    vkDestroyPipelineLayout(ctx_.device, shadowLayout_, nullptr);
+    destroyPipelines();
+    savePipelineCache();
+    vkDestroyPipelineCache(ctx_.device, pipelineCache_, nullptr);
     vkDestroyDescriptorPool(ctx_.device, descriptorPool_, nullptr);
     vkDestroyDescriptorSetLayout(ctx_.device, setLayout_, nullptr);
     vkDestroyDescriptorSetLayout(ctx_.device, screenSetLayout_, nullptr);
@@ -216,16 +221,20 @@ void Renderer::destroyBuffer(Buffer& buffer) {
     buffer = {};
 }
 
-// Anti-aliasing: WORLDTHING_AA = taa (default), msaa or off. WORLDTHING_MSAA = 1, 2, 4 or 8 samples (default 4
-// under msaa; setting it alone picks msaa), lowered to what the GPU supports for both the colour and the depth
-// target. TAA draws single-sampled.
-void Renderer::chooseMsaaSamples() {
+// Anti-aliasing: the setting, unless WORLDTHING_AA = taa, msaa or off overrides it. WORLDTHING_MSAA = 1, 2, 4 or 8
+// samples (default 4 under msaa; setting it alone picks msaa). Sample counts are lowered to what the GPU supports
+// for both the colour and the depth target. TAA draws single-sampled.
+void Renderer::chooseMsaaSamples(AntiAliasing setting) {
     const char* msaaEnv = std::getenv("WORLDTHING_MSAA");
-    std::string mode = msaaEnv ? "msaa" : "taa";
-    if (const char* env = std::getenv("WORLDTHING_AA")) mode = env;
-    int requested = 1;
-    if (mode == "msaa") requested = msaaEnv ? std::max(1, std::atoi(msaaEnv)) : 4;
-    taaEnabled_ = mode == "taa";
+    const char* aaEnv = std::getenv("WORLDTHING_AA");
+    bool taa = setting == AntiAliasing::Taa;
+    int requested = setting == AntiAliasing::Msaa2 ? 2 : setting == AntiAliasing::Msaa4 ? 4 : 1;
+    if (aaEnv || msaaEnv) {
+        const std::string mode = aaEnv ? aaEnv : "msaa";
+        taa = mode == "taa";
+        requested = mode == "msaa" ? (msaaEnv ? std::max(1, std::atoi(msaaEnv)) : 4) : 1;
+    }
+    taaEnabled_ = taa;
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(ctx_.physicalDevice, &props);
     const VkSampleCountFlags supported =
@@ -339,7 +348,7 @@ void Renderer::createFrames() {
         f.uiVertices = createBuffer(kMaxUiVertices * sizeof(UiVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
                                         VMA_ALLOCATION_CREATE_MAPPED_BIT);
-        f.weatherProbe = createBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        f.weatherProbe = createBuffer(sizeof(WeatherProbe), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                       VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
     }
 }
@@ -373,6 +382,10 @@ void Renderer::createLightingImages() {
                             .format = VK_FORMAT_R8G8B8A8_UNORM,
                             .extent = {kWeatherSize, kWeatherSize, 1},
                             .layers = 6});
+    weather2_ = createImage({.viewType = VK_IMAGE_VIEW_TYPE_CUBE,
+                             .format = VK_FORMAT_R8G8B8A8_UNORM,
+                             .extent = {kWeatherSize, kWeatherSize, 1},
+                             .layers = 6});
     detail_ = createImage({.type = VK_IMAGE_TYPE_3D,
                            .viewType = VK_IMAGE_VIEW_TYPE_3D,
                            .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -382,9 +395,13 @@ void Renderer::createLightingImages() {
                                     .extent = {kPrecipOcclusionSize, kPrecipOcclusionSize, 1},
                                     .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                     .aspect = VK_IMAGE_ASPECT_DEPTH_BIT});
+    createShadowMap();
+}
+
+void Renderer::createShadowMap() {
     shadowMap_ = createImage({.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                               .format = VK_FORMAT_D32_SFLOAT,
-                              .extent = {kShadowMapSize, kShadowMapSize, 1},
+                              .extent = {shadowMapSize_, shadowMapSize_, 1},
                               .layers = kShadowCascades,
                               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                               .aspect = VK_IMAGE_ASPECT_DEPTH_BIT});
@@ -397,6 +414,98 @@ void Renderer::createLightingImages() {
         view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, static_cast<uint32_t>(i), 1};
         VK_CHECK(vkCreateImageView(ctx_.device, &view, nullptr, &shadowLayerViews_[i]));
     }
+}
+
+void Renderer::destroyShadowMap() {
+    for (VkImageView& v : shadowLayerViews_) {
+        vkDestroyImageView(ctx_.device, v, nullptr);
+        v = VK_NULL_HANDLE;
+    }
+    destroyImage(shadowMap_);
+}
+
+void Renderer::setShadowMapSize(uint32_t size) {
+    if (size == shadowMapSize_) return;
+    vkDeviceWaitIdle(ctx_.device);
+    destroyShadowMap();
+    shadowMapSize_ = size;
+    createShadowMap();
+
+    // Into the layout the frames expect between shadow passes (recordShadows' first barrier starts from it).
+    VkCommandBufferAllocateInfo cmdInfo{};
+    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdInfo.commandPool = commandPool_;
+    cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdInfo.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    VK_CHECK(vkAllocateCommandBuffers(ctx_.device, &cmdInfo, &cmd));
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+    imageBarrier(cmd, shadowMap_.handle, VK_IMAGE_ASPECT_DEPTH_BIT, VK_PIPELINE_STAGE_2_NONE, 0,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    VK_CHECK(vkQueueSubmit(ctx_.queue, 1, &submit, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx_.queue));
+    vkFreeCommandBuffers(ctx_.device, commandPool_, 1, &cmd);
+
+    // Rebind it in every frame's set 0 (binding 9).
+    for (Frame& f : frames_) {
+        const VkDescriptorImageInfo image{shadowSampler_, shadowMap_.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = f.descriptorSet;
+        write.dstBinding = 9;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image;
+        vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
+    }
+}
+
+void Renderer::setAntiAliasing(AntiAliasing mode) {
+    if (mode == antiAliasing_) return;
+    antiAliasing_ = mode;
+    const VkSampleCountFlagBits oldSamples = msaaSamples_;
+    const bool oldTaa = taaEnabled_;
+    chooseMsaaSamples(mode);
+    if (msaaSamples_ == oldSamples && taaEnabled_ == oldTaa) return;  // e.g. an environment override
+    vkDeviceWaitIdle(ctx_.device);
+    destroyPipelines();
+    createPipelines();
+    onSwapchainRecreated();  // screen images (MSAA targets, TAA history) and their descriptors
+}
+
+void Renderer::destroyPipelines() {
+    for (VkPipeline p : {terrainPipeline_, terrainCutoutPipeline_, terrainShadowPipeline_, cullPipeline_,
+                         hizDepthPipeline_, hizReducePipeline_, pipeline_, waterPipeline_, underwaterPipeline_,
+                         skyPipeline_, shadowPipeline_, compositePipeline_, tonemapPipeline_, uiPipeline_,
+                         compute_.transmittance, compute_.multiScatter, compute_.irradiance, compute_.coverage,
+                         compute_.detail, compute_.skyView, compute_.aerial, compute_.clouds, compute_.bloom,
+                         compute_.taa, compute_.shafts, compute_.weather, compute_.cloudsReconstruct, precipPipeline_,
+                         hazePipeline_, boltPipeline_})
+        vkDestroyPipeline(ctx_.device, p, nullptr);
+    for (VkPipelineLayout l : {cullLayout_, hizLayout_, terrainShadowLayout_, pipelineLayout_, computeLayout_,
+                               shadowLayout_})
+        vkDestroyPipelineLayout(ctx_.device, l, nullptr);
+}
+
+void Renderer::savePipelineCache() {
+    size_t size = 0;
+    if (vkGetPipelineCacheData(ctx_.device, pipelineCache_, &size, nullptr) != VK_SUCCESS || size == 0) return;
+    std::vector<char> data(size);
+    if (vkGetPipelineCacheData(ctx_.device, pipelineCache_, &size, data.data()) != VK_SUCCESS) return;
+    const std::filesystem::path path = settings::path().parent_path() / "pipelines.bin";
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream(path, std::ios::binary | std::ios::trunc).write(data.data(), static_cast<std::streamsize>(size));
 }
 
 void Renderer::setClimate(const std::vector<uint8_t>& texels) {
@@ -687,7 +796,7 @@ void Renderer::destroyScreenImages() {
 
 void Renderer::createDescriptors() {
     constexpr VkShaderStageFlags kAll = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-    constexpr uint32_t kSet0Bindings = 24, kSet1Bindings = 3, kSet2Bindings = 26;
+    constexpr uint32_t kSet0Bindings = 25, kSet1Bindings = 3, kSet2Bindings = 27;
     static_assert(11 + kBloomMips <= 17, "bloom mips overlap the TAA storage bindings");
 
     auto makeLayout = [&](uint32_t count, VkDescriptorType type0, VkDescriptorType rest, VkShaderStageFlags stages) {
@@ -772,6 +881,7 @@ void Renderer::createDescriptors() {
         {17, linearClampSampler_, climate_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {18, linearClampSampler_, weather_.view, VK_IMAGE_LAYOUT_GENERAL},
         {23, nearestSampler_, precipOcclusion_.view, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL},
+        {24, linearClampSampler_, weather2_.view, VK_IMAGE_LAYOUT_GENERAL},
     };
     for (Frame& f : frames_) {
         VkDescriptorBufferInfo bufferInfo{f.uniforms.handle, 0, sizeof(FrameUniforms)};
@@ -803,7 +913,7 @@ void Renderer::createDescriptors() {
         {0, transmittance_.storageView}, {1, multiScatter_.storageView}, {2, irradiance_.storageView},
         {3, skyView_.storageView},       {4, apScatter_.storageView},    {5, apTransmit_.storageView},
         {6, coverage_.storageView},      {7, detail_.storageView},       {10, skyViewMoon_.storageView},
-        {21, weather_.storageView}};
+        {21, weather_.storageView},      {26, weather2_.storageView}};
     std::vector<VkDescriptorImageInfo> infos;
     infos.reserve(std::size(storage));
     std::vector<VkWriteDescriptorSet> writes;
@@ -1026,6 +1136,12 @@ void Renderer::createPipelines() {
                                   .colorFormat = postFormat,
                                   .cull = VK_CULL_MODE_NONE,
                                   .blend = Blend::Premultiplied});
+    boltPipeline_ = makePipeline({.vert = "lightning.vert.spv",
+                                  .frag = "lightning.frag.spv",
+                                  .vertexInput = false,
+                                  .colorFormat = postFormat,
+                                  .cull = VK_CULL_MODE_NONE,
+                                  .blend = Blend::Premultiplied});
 
     compute_.transmittance = makeComputePipeline("transmittance.comp.spv");
     compute_.multiScatter = makeComputePipeline("multiscatter.comp.spv");
@@ -1052,7 +1168,7 @@ VkPipeline Renderer::makeComputePipeline(const char* name, VkPipelineLayout layo
     info.stage.pName = "main";
     info.layout = layout ? layout : computeLayout_;
     VkPipeline pipeline;
-    VK_CHECK(vkCreateComputePipelines(ctx_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
+    VK_CHECK(vkCreateComputePipelines(ctx_.device, pipelineCache_, 1, &info, nullptr, &pipeline));
     vkDestroyShaderModule(ctx_.device, module, nullptr);
     return pipeline;
 }
@@ -1194,7 +1310,7 @@ VkPipeline Renderer::makePipeline(const PipelineDesc& desc) {
     info.pDynamicState = &dynamic;
     info.layout = desc.layout ? desc.layout : pipelineLayout_;
     VkPipeline pipeline;
-    VK_CHECK(vkCreateGraphicsPipelines(ctx_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
+    VK_CHECK(vkCreateGraphicsPipelines(ctx_.device, pipelineCache_, 1, &info, nullptr, &pipeline));
 
     vkDestroyShaderModule(ctx_.device, vert, nullptr);
     if (frag) vkDestroyShaderModule(ctx_.device, frag, nullptr);
@@ -1284,6 +1400,15 @@ TerrainHandle Renderer::uploadTerrain(const TerrainMesh& mesh, const glm::dvec3&
     node.shadowCount = mesh.shadowCount();
     node.faceCount = static_cast<uint32_t>(mesh.faces.size());
     node.clusterCount = static_cast<uint32_t>(mesh.clusters.size());
+    node.shadowClusters.clear();
+    for (const TerrainCluster& cl : mesh.clusters) {
+        if (cl.segment != kSegLit && cl.segment != kSegLeaves) continue;
+        // Every face normal is within acos(cosAngle) of the axis, so all face away from the light when the
+        // axis is more than 90 degrees + that from it. Leaves are see-through: their far sides still show.
+        const bool cullable = cl.segment == kSegLit && cl.cosAngle >= -1.0f;
+        const float sinCone = std::sqrt(std::max(0.0f, 1.0f - cl.cosAngle * cl.cosAngle));
+        node.shadowClusters.push_back({cl.firstFace, cl.faceCount, cl.axis, cullable ? -sinCone - 0.02f : -2.0f});
+    }
     queueUpload(node.buffer.handle, 0,
                 {{mesh.corners.data(), cornerBytes}, {mesh.clusters.data(), clusterBytes}, {mesh.faces.data(), faceBytes}});
 
@@ -1421,6 +1546,8 @@ void Renderer::writeTerrainFrameData(Frame& frame, const FrameDrawLists& draws) 
     VK_CHECK(vmaFlushAllocation(ctx_.allocator, frame.terrainCandidates.allocation, 0, VK_WHOLE_SIZE));
 
     auto* cmds = static_cast<VkDrawIndexedIndirectCommand*>(frame.shadowCommands.mapped);
+    static const bool noLightCull = std::getenv("WORLDTHING_NO_SHADOW_FACE_CULL") != nullptr;  // A/B switch
+    const bool lightFacing = !noLightCull && glm::dot(draws.shadowLightDir, draws.shadowLightDir) > 0.5f;
     for (int c = 0; c < kShadowCascades; ++c) {
         uint32_t n = 0;
         VkDrawIndexedIndirectCommand* out = cmds + size_t(c) * kMaxShadowDraws;
@@ -1428,14 +1555,31 @@ void Renderer::writeTerrainFrameData(Frame& frame, const FrameDrawLists& draws) 
             for (TerrainHandle h : draws.terrainShadow[c]) {
                 if (h == kNoTerrain) continue;
                 const TerrainNode& node = terrainNodes_[h];
-                // Whole shadow range of the node, in pieces the shared index buffer covers.
-                for (uint32_t first = node.shadowFirst, end = node.shadowFirst + node.shadowCount; first < end && n < kMaxShadowDraws;) {
-                    const uint32_t count = std::min(end - first, kMaxClusterFaces);
-                    out[n++] = {count * 6, 1, 0, static_cast<int32_t>(first * 4), h};
-                    ++timings_.shadowDraws;
-                    timings_.shadowTriangles += count * 2;
-                    first += count;
+                // The node's shadow range without the clusters facing away from the light, adjacent clusters
+                // merged, in pieces the shared index buffer covers.
+                auto emit = [&](uint32_t first, uint32_t end) {
+                    while (first < end && n < kMaxShadowDraws) {
+                        const uint32_t count = std::min(end - first, kMaxClusterFaces);
+                        out[n++] = {count * 6, 1, 0, static_cast<int32_t>(first * 4), h};
+                        ++timings_.shadowDraws;
+                        timings_.shadowTriangles += count * 2;
+                        first += count;
+                    }
+                };
+                if (!lightFacing) {
+                    emit(node.shadowFirst, node.shadowFirst + node.shadowCount);
+                    continue;
                 }
+                uint32_t runFirst = 0, runEnd = 0;
+                for (const ShadowCluster& cl : node.shadowClusters) {
+                    if (glm::dot(cl.axis, draws.shadowLightDir) < cl.cullBelow) continue;
+                    if (cl.first != runEnd) {
+                        emit(runFirst, runEnd);
+                        runFirst = cl.first;
+                    }
+                    runEnd = cl.first + cl.count;
+                }
+                emit(runFirst, runEnd);
             }
         frame.shadowCommandCount[c] = n;
     }
@@ -1517,7 +1661,7 @@ bool Renderer::drawFrame(const FrameUniforms& frameUniforms, const FrameDrawList
 
     if (frame.probeWritten) {  // the weather at the camera, as this slot's last frame saw it
         VK_CHECK(vmaInvalidateAllocation(ctx_.allocator, frame.weatherProbe.allocation, 0, VK_WHOLE_SIZE));
-        std::memcpy(&weatherProbe_, frame.weatherProbe.mapped, sizeof(weatherProbe_));
+        std::memcpy(static_cast<void*>(&weatherProbe_), frame.weatherProbe.mapped, sizeof(weatherProbe_));
     }
 
     FrameUniforms uniforms = frameUniforms;
@@ -1549,7 +1693,8 @@ bool Renderer::drawFrame(const FrameUniforms& frameUniforms, const FrameDrawList
     }
 
     VK_CHECK(vkResetCommandBuffer(frame.cmd, 0));
-    timings_.opaqueDraws = timings_.shadowDraws = 0;
+    timings_.opaqueDraws = timings_.shadowDraws = timings_.waterDraws = 0;
+    timings_.waterTriangles = 0;
     timings_.opaqueTriangles = timings_.shadowTriangles = 0;
     timings_.terrainClustersTested = timings_.terrainClustersOccluded = 0;
     if (frame.statsWritten) {  // what this slot's last frame drew, counted by the GPU's cull
@@ -1638,7 +1783,7 @@ bool Renderer::drawFrame(const FrameUniforms& frameUniforms, const FrameDrawList
 void Renderer::recordStaticGeneration(VkCommandBuffer cmd, VkDescriptorSet set) {
     constexpr auto kColor = VK_IMAGE_ASPECT_COLOR_BIT;
     for (Image* image : {&transmittance_, &multiScatter_, &irradiance_, &skyView_, &skyViewMoon_, &apScatter_,
-                         &apTransmit_, &detail_, &weather_})
+                         &apTransmit_, &detail_, &weather_, &weather2_})
         imageBarrier(cmd, image->handle, kColor, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     imageBarrier(cmd, coverage_.handle, kColor, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1717,8 +1862,8 @@ void Renderer::recordShadows(VkCommandBuffer cmd, const FrameUniforms& uniforms,
                  kDepthStages, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                  VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
-    const VkViewport viewport{0.0f, 0.0f, float(kShadowMapSize), float(kShadowMapSize), 0.0f, 1.0f};
-    const VkRect2D scissor{{0, 0}, {kShadowMapSize, kShadowMapSize}};
+    const VkViewport viewport{0.0f, 0.0f, float(shadowMapSize_), float(shadowMapSize_), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, {shadowMapSize_, shadowMapSize_}};
     for (int i = 0; i < kShadowCascades; ++i) {
         if (!draws.renderCascade[i]) continue;
         VkRenderingAttachmentInfo depth{};
@@ -1826,7 +1971,9 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     const VkDescriptorSet computeSets[] = {set, screenSets_[frameIndex_], storageSet_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout_, 0, 3, computeSets, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_.skyView);
-    for (int32_t light = 0; light < 2; ++light) {  // the sunlit sky, then the moonlit one
+    // The sunlit sky, then the moonlit one: only while the moon gives light (readers skip it otherwise).
+    const bool moonLit = uniforms.moonIllum.r + uniforms.moonIllum.g + uniforms.moonIllum.b > 0.0f;
+    for (int32_t light = 0; light < (moonLit ? 2 : 1); ++light) {
         vkCmdPushConstants(cmd, computeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(light), &light);
         vkCmdDispatch(cmd, groups(kSkyViewSize.width, 8), groups(kSkyViewSize.height, 8), 1);
     }
@@ -1971,7 +2118,12 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
     writeTimestamp(cmd, 4);
     if (!draws.water.empty()) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, waterPipeline_);
+        const uint32_t draws0 = timings_.opaqueDraws;
+        const uint64_t tris0 = timings_.opaqueTriangles;
         drawMeshes(cmd, draws.water);
+        timings_.waterDraws = timings_.opaqueDraws - draws0;
+        timings_.waterTriangles = timings_.opaqueTriangles - tris0;
+        timings_.opaqueDraws = draws0, timings_.opaqueTriangles = tris0;
     }
     vkCmdEndRendering(cmd);
     writeTimestamp(cmd, 5);
@@ -2035,9 +2187,10 @@ void Renderer::recordCommands(VkCommandBuffer cmd, uint32_t imageIndex, const Fr
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
     }
-    // Without TAA, rain and snow draw straight into hdr_ here.
+    // Without TAA, rain, snow, fog and lightning bolts draw straight into hdr_ here.
     const bool precip = !underwater && (uniforms.precipParams.x + uniforms.precipParams.y > 0.0f ||
-                                        uniforms.weatherLocal.y > 0.003f);
+                                        uniforms.weatherLocal.y > 0.003f || uniforms.weatherLocal2.x > 0.01f ||
+                                        uniforms.weatherExtra.w > 0.5f);
     if (precip && !taaEnabled_) recordPrecipitation(cmd, uniforms, rendering, hdr_.view);
     writeTimestamp(cmd, 7);
 
@@ -2192,16 +2345,24 @@ void Renderer::recordPrecipitation(VkCommandBuffer cmd, const FrameUniforms& uni
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &rendering.renderArea);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 2, sets, 0, nullptr);
-    if (uniforms.weatherLocal.y > 0.003f) {
+    // Lightning bolts first: the haze, rain and snow lie in front of them.
+    const uint32_t boltSegments = static_cast<uint32_t>(uniforms.weatherExtra.w);
+    if (boltSegments > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boltPipeline_);
+        vkCmdDraw(cmd, 6, std::min<uint32_t>(boltSegments, kMaxBoltSegments), 0, 0);
+    }
+    if (uniforms.weatherLocal.y > 0.003f || uniforms.weatherLocal2.x > 0.01f) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hazePipeline_);
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
     const uint32_t inner = static_cast<uint32_t>(uniforms.precipParams.x);
     const uint32_t outer = static_cast<uint32_t>(uniforms.precipParams.y);
-    if (inner + outer > 0) {
+    const uint32_t splashes = static_cast<uint32_t>(uniforms.precipParams.w);
+    if (inner + outer + splashes > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, precipPipeline_);
         if (inner > 0) vkCmdDraw(cmd, 6, std::min(inner, kPrecipInner), 0, 0);
         if (outer > 0) vkCmdDraw(cmd, 6, std::min(outer, kPrecipOuter), 0, kPrecipInner);
+        if (splashes > 0) vkCmdDraw(cmd, 6, std::min(splashes, kPrecipSplashes), 0, kPrecipInner + kPrecipOuter);
     }
     vkCmdEndRendering(cmd);
 }

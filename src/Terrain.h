@@ -248,6 +248,10 @@ private:
     double forestDensity(const glm::dvec3& dir, Biome biome) const;
     // Block of the generated trees around a column at layer k (Air if none).
     Block treeBlockAt(const planet::Column& c, int k) const;
+    // treeInCell without the per-thread result cache.
+    std::optional<std::pair<planet::Column, Tree>> computeTreeInCell(int face, int gx, int gy, bool checkCaves) const;
+
+    uint64_t instance_ = 0;  // tells this instance's thread-local tree cache entries apart
 
     uint32_t seed_ = 0;
     bool trees_ = true;   // debug: WORLDTHING_NO_TREES turns tree generation off (for A/B benchmarks)

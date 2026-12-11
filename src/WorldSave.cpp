@@ -171,6 +171,10 @@ bool parseLevel(const std::string& bytes, const std::string& folder, LevelData& 
 
 fs::path root() {
     if (const char* dir = std::getenv("WORLDTHING_SAVE_DIR"); dir && *dir) return dir;
+#ifdef _WIN32
+    if (const char* appData = std::getenv("APPDATA"); appData && *appData)
+        return fs::u8path(appData) / "WorldThing" / "saves";
+#endif
     if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) return fs::path(xdg) / "WorldThing" / "saves";
     if (const char* home = std::getenv("HOME"); home && *home)
         return fs::path(home) / ".local" / "share" / "WorldThing" / "saves";

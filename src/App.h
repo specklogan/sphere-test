@@ -8,7 +8,9 @@
 #include "ScriptHost.h"
 #include "Settings.h"
 #include "SkyBodies.h"
+#include "Lightning.h"
 #include "Weather.h"
+#include "WeatherSystems.h"
 #include "Terrain.h"
 #include "World.h"
 
@@ -71,6 +73,7 @@ private:
     void recreateSwapchain();
     // Switches the window between windowed, borderless (fullscreen windowed) and fullscreen, and saves the choice.
     void applyDisplayMode(DisplayMode mode);
+    void applyVideoSettings(const VideoSettings& old, bool force);
     GLFWmonitor* currentMonitor() const;  // the monitor the window is on (most overlap), else the primary
     void rememberWindowedRect();          // the windowed position and size, to restore when leaving fullscreen
     void setMouseCaptured(bool captured);
@@ -153,6 +156,11 @@ private:
     } precipOcclusion_;
     std::vector<TerrainHandle> precipCasters_;
     double weatherTime_ = 0.0;  // time_ at the last weather update
+    std::unique_ptr<WeatherSystems> weatherSystems_;  // wind bands and storms (per world: seeded by it)
+    std::unique_ptr<Lightning> lightning_;
+    glm::dvec2 precipDrift_{0.0};  // the wind's drift of the rain and snow, lattice blocks (mod 64)
+    double fogBase_ = 0.0;         // smoothed ground height under the camera (the fog's base)
+    bool fogBaseValid_ = false;
 
     bool framebufferResized_ = false;
     Settings settings_;
@@ -193,7 +201,7 @@ private:
     SectionTimes benchTotals_;
     double benchGpu_[10]{};  // upload, atmosphere, shadow, opaque, water, clouds, underwater, taa, precip, post
     double benchNodesDrawn_ = 0.0;
-    double benchDraws_[2]{}, benchTriangles_[2]{};  // opaque, shadow (per frame, summed)
+    double benchDraws_[3]{}, benchTriangles_[3]{};  // opaque, shadow, water (per frame, summed)
     double benchCull_[4]{};  // terrain clusters tested, occluded (GPU), nodes horizon-culled (CPU), occlusion frames
     size_t benchNodesDrawnMax_ = 0;
     PlanetLod::BuildStats benchBuilds_;

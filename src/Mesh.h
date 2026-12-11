@@ -62,7 +62,8 @@ struct MeshData {
 enum class FaceKind : uint32_t { Cube = 0, Torch = 1, Lava = 2, Plant = 3 };
 
 // word 0: cx (6 bits) | cy (6) << 6 | dir (3) << 12 | flip << 15 | kind (3) << 16 | cutout << 19 | submerged << 20 |
-//         biome tint << 21 | far colour set << 22 | plant: second diagonal << 23, back side << 24
+//         biome tint << 21 | far colour set << 22 | plant: second diagonal << 23, back side << 24 |
+//         merged top faces: (width - 1) << 25, (height - 1) << 28, in cells (3 bits each)
 // word 1: bottom layer (int16) | height in layers (uint16) << 16 (plants and torches: their cell's layer, 1)
 // word 2: texture layer + 1 (8 bits, 0 = untextured) | AO per corner (2 bits each) << 8 | plant offset u, v
 //         (int8 each, 127 = 0.2 blocks) << 16, << 24

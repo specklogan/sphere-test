@@ -11,22 +11,44 @@ endif()
 # --- Dependencies -----------------------------------------------------------
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 find_package(glm CONFIG QUIET)
+find_path(GLM_INCLUDE_DIR glm/glm.hpp HINTS ${Vulkan_INCLUDE_DIRS} $ENV{VULKAN_SDK}/include)
 find_package(Threads REQUIRED)
 
 find_path(VMA_INCLUDE_DIR vma/vk_mem_alloc.h
     HINTS ${Vulkan_INCLUDE_DIRS} $ENV{VULKAN_SDK}/include)
 if(NOT VMA_INCLUDE_DIR)
-    message(FATAL_ERROR "vk_mem_alloc.h not found (expected in the Vulkan SDK include dir)")
+    # The Vulkan SDK only ships VMA as an optional component (e.g. not in a default Windows install).
+    set(_vma_header ${CMAKE_BINARY_DIR}/_deps/vma/include/vma/vk_mem_alloc.h)
+    if(NOT EXISTS ${_vma_header})
+        message(STATUS "vk_mem_alloc.h not in the Vulkan SDK: downloading VMA 3.3.0")
+        file(DOWNLOAD
+            https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.3.0/include/vk_mem_alloc.h
+            ${_vma_header} STATUS _vma_status TLS_VERIFY ON)
+        list(GET _vma_status 0 _vma_code)
+        if(NOT _vma_code EQUAL 0)
+            file(REMOVE ${_vma_header})
+            message(FATAL_ERROR "vk_mem_alloc.h not found and download failed: ${_vma_status}")
+        endif()
+    endif()
+    set(VMA_INCLUDE_DIR ${CMAKE_BINARY_DIR}/_deps/vma/include CACHE PATH "" FORCE)
 endif()
 
 # .NET hosting (nethost) for the C# gameplay layer.
 find_program(DOTNET_EXECUTABLE dotnet REQUIRED)
-set(NETHOST_DIR "" CACHE PATH "Directory containing nethost.h, hostfxr.h and libnethost.a")
+if(WIN32)
+    # Import library for nethost.dll (the static libnethost.lib is built with /MT and clashes with /MD).
+    set(NETHOST_LIB_NAME nethost.lib)
+    set(NETHOST_RID win-x64)
+else()
+    set(NETHOST_LIB_NAME libnethost.a)
+    set(NETHOST_RID *)
+endif()
+set(NETHOST_DIR "" CACHE PATH "Directory containing nethost.h, hostfxr.h and ${NETHOST_LIB_NAME}")
 if(NOT NETHOST_DIR)
     get_filename_component(_dotnet_real ${DOTNET_EXECUTABLE} REALPATH)
     get_filename_component(_dotnet_root ${_dotnet_real} DIRECTORY)
     file(GLOB _nethost_candidates
-        ${_dotnet_root}/packs/Microsoft.NETCore.App.Host.*/10.*/runtimes/*/native/nethost.h)
+        ${_dotnet_root}/packs/Microsoft.NETCore.App.Host.*/10.*/runtimes/${NETHOST_RID}/native/nethost.h)
     if(_nethost_candidates)
         list(SORT _nethost_candidates COMPARE NATURAL ORDER DESCENDING)
         list(GET _nethost_candidates 0 _nethost_header)
@@ -34,7 +56,7 @@ if(NOT NETHOST_DIR)
         set(NETHOST_DIR ${_nethost_dir} CACHE PATH "" FORCE)
     endif()
 endif()
-if(NOT EXISTS ${NETHOST_DIR}/nethost.h OR NOT EXISTS ${NETHOST_DIR}/libnethost.a)
+if(NOT EXISTS ${NETHOST_DIR}/nethost.h OR NOT EXISTS ${NETHOST_DIR}/${NETHOST_LIB_NAME})
     message(FATAL_ERROR "nethost not found: install the .NET 10 SDK or set NETHOST_DIR")
 endif()
 message(STATUS "nethost: ${NETHOST_DIR}")
@@ -50,6 +72,15 @@ FetchContent_Declare(glfw
     GIT_TAG        3.4
     GIT_SHALLOW    TRUE)
 FetchContent_MakeAvailable(glfw)
+
+# GLM is header-only; fetch it when neither a package nor the Vulkan SDK provides it.
+if(NOT TARGET glm::glm AND NOT GLM_INCLUDE_DIR)
+    FetchContent_Declare(glm
+        GIT_REPOSITORY https://github.com/g-truc/glm.git
+        GIT_TAG        1.0.1
+        GIT_SHALLOW    TRUE)
+    FetchContent_MakeAvailable(glm)
+endif()
 
 # --- Shaders ----------------------------------------------------------------
 set(SHADER_SRC_DIR ${CMAKE_SOURCE_DIR}/shaders)
@@ -125,6 +156,8 @@ add_executable(WorldThing
     src/Physics.cpp
     src/Water.cpp
     src/Weather.cpp
+    src/WeatherSystems.cpp
+    src/Lightning.cpp
     src/Paths.cpp
     src/ScriptApi.cpp
     src/ScriptHost.cpp
@@ -135,9 +168,11 @@ add_dependencies(WorldThing shaders scripts)
 target_include_directories(WorldThing SYSTEM PRIVATE ${VMA_INCLUDE_DIR} ${NETHOST_DIR}
     ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(WorldThing PRIVATE Vulkan::Vulkan glfw Threads::Threads
-    ${NETHOST_DIR}/libnethost.a ${CMAKE_DL_LIBS})
+    ${NETHOST_DIR}/${NETHOST_LIB_NAME} ${CMAKE_DL_LIBS})
 if(TARGET glm::glm)
     target_link_libraries(WorldThing PRIVATE glm::glm)
+elseif(GLM_INCLUDE_DIR)
+    target_include_directories(WorldThing SYSTEM PRIVATE ${GLM_INCLUDE_DIR})
 endif()
 
 target_compile_definitions(WorldThing PRIVATE
@@ -146,13 +181,21 @@ target_compile_definitions(WorldThing PRIVATE
     TEXTURE_DIR="${CMAKE_SOURCE_DIR}/textures/"
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     GLM_FORCE_RADIANS)
-target_compile_options(WorldThing PRIVATE -Wall -Wextra -Wpedantic)
+if(MSVC)
+    target_compile_definitions(WorldThing PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS
+        _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING)
+    target_compile_options(WorldThing PRIVATE /W3 /utf-8 /Zc:__cplusplus /permissive-)
+    add_custom_command(TARGET WorldThing POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NETHOST_DIR}/nethost.dll $<TARGET_FILE_DIR:WorldThing>)
+else()
+    target_compile_options(WorldThing PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 # Profile and play with an optimized build: cmake -B build-rel -DCMAKE_BUILD_TYPE=RelWithDebInfo
 # (Debug keeps -O0 and the Vulkan validation layers, so it is several times slower.)
 # -march=native: faster noise and meshing, but the binary only runs on CPUs like this one.
 option(WORLDTHING_NATIVE "Optimize for this machine's CPU (-march=native)" OFF)
-if(WORLDTHING_NATIVE)
+if(WORLDTHING_NATIVE AND NOT MSVC)
     target_compile_options(WorldThing PRIVATE -march=native)
 endif()
 

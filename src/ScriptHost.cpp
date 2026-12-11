@@ -6,7 +6,15 @@
 #include <hostfxr.h>
 #include <nethost.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -21,9 +29,28 @@ std::string hexCode(int32_t rc) {
     return buf;
 }
 
+// hostfxr takes char_t strings: wchar_t on Windows, char (UTF-8) elsewhere.
+#ifdef _WIN32
+#define STR(s) L##s
+using HostString = std::wstring;
+HostString toHost(const std::string& s) { return std::filesystem::u8path(s).wstring(); }
+void* openLibrary(const char_t* path) { return reinterpret_cast<void*>(LoadLibraryW(path)); }
+void* librarySymbol(void* lib, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+}
+std::string libraryError() { return "error " + std::to_string(GetLastError()); }
+#else
+#define STR(s) s
+using HostString = std::string;
+HostString toHost(const std::string& s) { return s; }
+void* openLibrary(const char_t* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+void* librarySymbol(void* lib, const char* name) { return dlsym(lib, name); }
+std::string libraryError() { return dlerror(); }
+#endif
+
 template <typename Fn>
 Fn loadSymbol(void* lib, const char* name) {
-    void* sym = dlsym(lib, name);
+    void* sym = librarySymbol(lib, name);
     if (!sym) throw std::runtime_error(std::string("hostfxr is missing ") + name);
     return reinterpret_cast<Fn>(sym);
 }
@@ -43,17 +70,17 @@ ScriptHost::ScriptHost(ScriptContext& ctx, const std::string& scriptDir) {
 
     // 1. Locate and load hostfxr: a runtime bundled next to the executable (packaged builds), else the
     //    installed .NET runtime.
-    const std::string bundledRoot = paths::bundledDotnetRoot();
+    const HostString bundledRoot = toHost(paths::bundledDotnetRoot());
     get_hostfxr_parameters fxrParams{sizeof(get_hostfxr_parameters), nullptr,
                                      bundledRoot.empty() ? nullptr : bundledRoot.c_str()};
-    char hostfxrPath[4096];
-    size_t pathSize = sizeof(hostfxrPath);
+    char_t hostfxrPath[4096];
+    size_t pathSize = sizeof(hostfxrPath) / sizeof(char_t);
     if (const int rc = get_hostfxr_path(hostfxrPath, &pathSize, &fxrParams); rc != 0) {
         throw std::runtime_error("Could not find the .NET runtime (get_hostfxr_path " + hexCode(rc) +
                                  "). Install the .NET 10 runtime or set DOTNET_ROOT.");
     }
-    void* lib = dlopen(hostfxrPath, RTLD_NOW | RTLD_LOCAL);
-    if (!lib) throw std::runtime_error(std::string("Failed to load hostfxr: ") + dlerror());
+    void* lib = openLibrary(hostfxrPath);
+    if (!lib) throw std::runtime_error("Failed to load hostfxr: " + libraryError());
     // The runtime cannot be unloaded once started, so lib is intentionally never dlclose'd.
 
     auto initForConfig = loadSymbol<hostfxr_initialize_for_runtime_config_fn>(lib, "hostfxr_initialize_for_runtime_config");
@@ -63,7 +90,7 @@ ScriptHost::ScriptHost(ScriptContext& ctx, const std::string& scriptDir) {
     // 2. Start the runtime from the engine assembly's runtimeconfig.
     const hostfxr_initialize_parameters initParams{sizeof(hostfxr_initialize_parameters), nullptr, bundledRoot.c_str()};
     hostfxr_handle handle = nullptr;
-    if (const int rc = initForConfig(runtimeConfig.c_str(), bundledRoot.empty() ? nullptr : &initParams, &handle); rc != 0 || !handle) {
+    if (const int rc = initForConfig(toHost(runtimeConfig).c_str(), bundledRoot.empty() ? nullptr : &initParams, &handle); rc != 0 || !handle) {
         if (handle) close(handle);
         throw std::runtime_error("Failed to start the .NET runtime (" + hexCode(rc) + ") from " + runtimeConfig);
     }
@@ -74,7 +101,7 @@ ScriptHost::ScriptHost(ScriptContext& ctx, const std::string& scriptDir) {
 
     // 3. Bind the managed entry point.
     WtInitializeFn initialize = nullptr;
-    if (const int r = loadAssembly(engineDll.c_str(), "WorldThing.Host, WorldThing.Engine", "Initialize",
+    if (const int r = loadAssembly(toHost(engineDll).c_str(), STR("WorldThing.Host, WorldThing.Engine"), STR("Initialize"),
                                    UNMANAGEDCALLERSONLY_METHOD, nullptr, reinterpret_cast<void**>(&initialize));
         r != 0 || !initialize) {
         throw std::runtime_error("Failed to bind WorldThing.Host.Initialize (" + hexCode(r) + ")");

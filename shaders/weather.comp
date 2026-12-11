@@ -5,19 +5,28 @@
 
 #include "common.glsl"
 #include "noise.glsl"
+#include "atmosphere.glsl"
+#include "clouds.glsl"
 
-// The weather cubemap, in the planet frame (src/Weather.h):
-//   r = cloud coverage 0..1, g = cloud type (0 flat stratus .. 1 towering cumulonimbus),
-//   b = precipitation rate 0..1, a = share of it that falls as snow.
-// The climate (climateCube: precipitation, temperature, elevation) sets how cloudy and wet a place tends to be;
-// weather fronts (slowly drifting, evolving noise) decide when. One face is recomputed per frame (all six at
-// the start), so each is at most six frames old: the weather moves far too slowly for that to show.
+// The weather cubemaps, in the planet frame (src/Weather.h):
+//   weatherCube:  r = cloud coverage 0..1, g = cloud type (0 stratus .. 0.35 cumulus .. 1 cumulonimbus),
+//                 b = precipitation rate 0..1, a = share of it that falls as snow;
+//   weatherCube2: r = cirrus 0..1, g = fog 0..1, b = wind / storminess 0..1, a = lightning potential 0..1.
+// The climate (climateCube: precipitation, temperature, elevation, land) sets how cloudy and wet a place tends to
+// be; weather fronts (evolving noise, carried east or west by the zonal wind bands) decide when, and the storm
+// systems (cyclones, WeatherSystems) twist the fronts into spirals and bring their own cloud and wind. One face
+// is recomputed per frame (all six at the start), so each is at most six frames old.
 //
-// mode 1: one workgroup reads the weather at the camera back for the CPU (Weather::update).
+// mode 1: one workgroup reads the weather around the camera back for the CPU (WeatherProbe).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 2, binding = 21, rgba8) uniform writeonly image2DArray outWeather;
+layout(set = 2, binding = 26, rgba8) uniform writeonly image2DArray outWeather2;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer ProbeBuf { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer ProbeBuf {
+    vec4 local;
+    vec4 local2;
+    vec4 storm[64];
+};
 
 layout(push_constant) uniform Push {
     int mode;
@@ -28,6 +37,7 @@ layout(push_constant) uniform Push {
 const float SIN_TILT = 0.39875;  // sin(23.5 degrees): the planet's axial tilt
 const float SEASON_AMPLITUDE = 14.0;  // degrees C at the poles (atmosphere::kSeasonAmplitude)
 const float LAPSE = 0.036;            // degrees C per block (WorldMap::kLapse)
+const float STORM_CELL = 2500.0;      // blocks between the probe's storm cells
 
 vec3 cubeDir(int face, vec2 uv) {
     vec2 st = uv * 2.0 - 1.0;
@@ -40,61 +50,191 @@ vec3 cubeDir(int face, vec2 uv) {
     return vec3(-s, -t, -1.0);
 }
 
-vec4 forcedWeather(int mode) {
-    if (mode == 1) return vec4(0.08, 0.0, 0.0, 0.0);   // clear
-    if (mode == 2) return vec4(0.6, 0.35, 0.0, 0.0);   // cloudy
-    if (mode == 3) return vec4(0.9, 0.45, 0.6, 0.0);   // rain
-    if (mode == 4) return vec4(0.96, 1.0, 1.0, 0.0);   // storm
-    return vec4(0.88, 0.3, 0.7, 1.0);                  // snow
+// Weather.h Override order. w1 as weatherCube, w2 as weatherCube2.
+void forcedWeather(int mode, out vec4 w1, out vec4 w2) {
+    if (mode == 1) { w1 = vec4(0.08, 0.3, 0.0, 0.0); w2 = vec4(0.15, 0.0, 0.15, 0.0); return; }    // clear
+    if (mode == 2) { w1 = vec4(0.6, 0.35, 0.0, 0.0); w2 = vec4(0.4, 0.0, 0.3, 0.0); return; }     // cloudy
+    if (mode == 3) { w1 = vec4(0.9, 0.45, 0.6, 0.0); w2 = vec4(0.5, 0.0, 0.4, 0.0); return; }     // rain
+    if (mode == 4) { w1 = vec4(0.96, 1.0, 1.0, 0.0); w2 = vec4(0.7, 0.0, 0.7, 1.0); return; }     // thunderstorm
+    if (mode == 6) { w1 = vec4(0.25, 0.1, 0.0, 0.0); w2 = vec4(0.1, 0.9, 0.05, 0.0); return; }    // fog
+    if (mode == 7) { w1 = vec4(0.97, 0.6, 1.0, 0.0); w2 = vec4(0.6, 0.0, 0.55, 0.15); return; }   // downpour
+    if (mode == 8) { w1 = vec4(0.95, 0.4, 1.0, 1.0); w2 = vec4(0.3, 0.0, 1.0, 0.0); return; }     // blizzard
+    w1 = vec4(0.88, 0.3, 0.7, 1.0); w2 = vec4(0.4, 0.0, 0.3, 0.0);                                 // snow
 }
 
-vec4 weatherAt(vec3 dir) {
+// Rotates v about the unit axis by angle a (counter-clockwise looking down the axis).
+vec3 rotateAbout(vec3 v, vec3 axis, float a) {
+    float c = cos(a), s = sin(a);
+    return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
+}
+
+vec3 eastOf(vec3 d) {
+    vec3 e = vec3(d.z, 0.0, -d.x);
+    float l = length(e);
+    return l > 1e-5 ? e / l : vec3(1.0, 0.0, 0.0);
+}
+
+// The fronts' noise at a lookup position in the weather-system frame.
+float frontNoise(vec3 q) {
+    vec3 evolve = vec3(0.0, frame.weatherParams.x, frame.weatherParams.x * 0.61);
+    vec3 warp = vec3(gradientNoise(q * 2.5 + evolve * 0.5 + 3.1, 0.0), gradientNoise(q * 2.5 + evolve * 0.5 + 9.7, 0.0),
+                     gradientNoise(q * 2.5 + evolve * 0.5 + 17.3, 0.0));
+    return fbm(q * 6.0 + warp * 0.6 + evolve, 3, 0.0);
+}
+
+void weatherAt(vec3 dir, out vec4 w1, out vec4 w2) {
     int forced = int(frame.weatherParams.z + 0.5);
-    if (forced > 0) return forcedWeather(forced);
+    if (forced > 0) {
+        forcedWeather(forced, w1, w2);
+        return;
+    }
 
     vec4 climate = textureLod(climateCube, dir, 0.0);
     float precip = climate.r;
     float temp0 = climate.g * 90.0 - 45.0;
     float elevation = climate.b * 800.0;
+    float land = climate.a;
 
-    // Fronts: drifting with the large-scale flow (weatherRow) and evolving (the domain slides through the noise).
-    vec3 q = vec3(dot(frame.weatherRow[0].xyz, dir), dot(frame.weatherRow[1].xyz, dir), dot(frame.weatherRow[2].xyz, dir));
-    vec3 evolve = vec3(0.0, frame.weatherParams.x, frame.weatherParams.x * 0.61);
-    vec3 warp = vec3(gradientNoise(q * 2.5 + evolve * 0.5 + 3.1, 0.0), gradientNoise(q * 2.5 + evolve * 0.5 + 9.7, 0.0),
-                     gradientNoise(q * 2.5 + evolve * 0.5 + 17.3, 0.0));
-    float f = fbm(q * 6.0 + warp * 0.6 + evolve, 3, 0.0);
+    // Storm systems: twist the fronts' lookup about each centre (more towards it, and turning as the storm
+    // spins), counter-clockwise in the north. Tropical cyclones add spiral rain bands, an eyewall and an eye.
+    vec3 sdir = dir;
+    float core = 0.0, arms = 0.0, eye = 0.0, cycWind = 0.0, outflow = 0.0;
+    int count = int(frame.weatherExtra.z + 0.5);
+    for (int i = 0; i < count; ++i) {
+        vec4 c = frame.cyclones[i];
+        vec4 shape = frame.cycloneShape[i];
+        float cosd = dot(dir, c.xyz);
+        if (cosd < cos(min(shape.x * 3.0, 3.0))) continue;
+        float d = acos(clamp(cosd, -1.0, 1.0)) / shape.x;  // in radii
+        float strength = abs(c.w);
+        float sgn = c.w >= 0.0 ? 1.0 : -1.0;
+        float falloff = exp(-d * d * 1.2);
+        float twist = sgn * (strength * 2.6 * exp(-d * d * 0.9) + shape.w * falloff);
+        sdir = rotateAbout(sdir, c.xyz, -twist);
+        core = max(core, strength * exp(-d * d * 2.2));
+        outflow = max(outflow, strength * exp(-d * d * 0.35));
+        if (shape.z > 0.5) {
+            vec3 e1 = normalize(cross(c.xyz, abs(c.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+            vec3 e2 = cross(c.xyz, e1);
+            vec3 t = dir - c.xyz * cosd;
+            float ang = atan(dot(t, e2), dot(t, e1));
+            float eyeR = shape.y / shape.x;
+            float phase = 3.0 * (ang - sgn * shape.w) + sgn * 7.0 * log(max(d, 0.03));
+            float bands = smoothstep(0.3, 0.85, 0.5 + 0.5 * sin(phase)) * (1.0 - smoothstep(0.5, 1.6, d));
+            float wall = exp(-pow((d - eyeR * 1.6) / (eyeR * 1.3), 2.0));
+            arms = max(arms, strength * max(bands, wall));
+            eye = max(eye, strength * (1.0 - smoothstep(eyeR * 0.6, eyeR * 1.1, d)));
+            cycWind = max(cycWind, strength * max(wall, 0.65 * exp(-d * d)));
+        } else {
+            cycWind = max(cycWind, strength * 0.6 * exp(-d * d * 1.5));
+        }
+    }
+
+    // Fronts: carried by the zonal bands (both neighbours' fields blended across a boundary) and evolving.
+    float bc = bandCoord(dir.y);
+    int bi = int(bc);
+    float bk = bc - float(bi);
+    float f = frontNoise(unturn(sdir, frontBandCS(bi)));
+    if (bk > 0.002) f = mix(f, frontNoise(unturn(sdir, frontBandCS(bi + 1))), bk);
     float front = smoothstep(-0.26, 0.26, f);
 
+    // The general circulation: a band of towering cloud along the thermal equator (the ITCZ, where the trades
+    // meet), clear skies under the subtropical highs either side of it, the storm tracks of the westerlies.
+    float lat = asin(clamp(dir.y, -1.0, 1.0));
+    float thermalEquator = 0.5 * (asin(frame.bandEdges.y) + asin(frame.bandEdges.z));
+    float fromEquator = abs(lat - thermalEquator);
+    float itcz = exp(-pow(fromEquator / 0.09, 2.0));
+    float subtropical = exp(-pow((fromEquator - 0.45) / 0.13, 2.0));
+    float stormTrack = exp(-pow((abs(lat) - 0.9) / 0.18, 2.0));
+
     // Coverage: the climate's typical cloudiness, swung up and down by the fronts (more so where it is wet).
-    float baseCov = mix(0.15, 0.72, precip);
-    float cov = clamp(baseCov + (front - 0.5) * 1.3 * mix(0.5, 1.0, precip), 0.0, 1.0);
+    float baseCov = mix(0.15, 0.72, precip) + 0.22 * itcz - 0.2 * subtropical + 0.08 * stormTrack;
+    float cov = clamp(baseCov + (front - 0.5) * 1.5 * mix(0.55, 1.0, precip), 0.0, 1.0);
 
     // Surface temperature now: lapse rate over the land's elevation, plus the season (the sun's declination;
     // summer in the hemisphere it stands over, stronger towards the poles).
     float tSurf = temp0 - LAPSE * elevation + SEASON_AMPLITUDE * dir.y * (frame.weatherParams.y / SIN_TILT);
 
-    // Type: towering convection where it is warm and wet, thick frontal cloud in strong systems, flat elsewhere
-    // (cold seas, the poles, fair weather).
-    float convective = smoothstep(16.0, 28.0, tSurf) * precip * smoothstep(0.3, 0.6, cov);
+    // Type: towering convection where it is warm and wet, thick frontal cloud in strong systems, fair-weather
+    // cumulus where it is mild, low flat stratocumulus over cold ground and seas.
+    float convective = smoothstep(16.0, 28.0, tSurf) * max(precip, itcz) * smoothstep(0.3, 0.6, cov);
     float frontal = smoothstep(0.72, 0.95, front) * 0.8;
-    float type = clamp(max(convective, frontal), 0.0, 1.0);
+    float cumulus = mix(0.08, 0.38, smoothstep(4.0, 16.0, tSurf));
+    float type = clamp(max(max(convective, frontal), cumulus), 0.0, 1.0);
+
+    // Storms: closed cloud at the core, bands of towering cloud (cyclones), a clear eye.
+    cov = max(cov, max(core * 0.95, arms));
+    type = max(type, max(arms, core * 0.8));
+    cov *= 1.0 - eye * 0.97;
 
     float rate = clamp((cov - 0.62) * 3.0, 0.0, 1.0) * mix(0.35, 1.0, type) * mix(0.4, 1.0, precip);
+    rate = max(rate, arms * 0.95);
+    rate *= 1.0 - eye;
     float snow = smoothstep(2.0, -2.0, tSurf);
-    return vec4(cov, type, rate, snow);
+    w1 = vec4(cov, type, rate, snow);
+
+    // Wind: stronger in the westerlies, in strong fronts, in storms and under showers.
+    float westerly = smoothstep(0.4, 0.6, abs(dir.y)) * (1.0 - smoothstep(0.82, 0.92, abs(dir.y)));
+    float wind = clamp(0.15 + 0.15 * westerly + 0.4 * smoothstep(0.65, 0.95, front) + cycWind + 0.25 * type * rate,
+                       0.0, 1.0);
+
+    // Cirrus: high, thin, streaked along the jet; thickest on the leading edges of systems and spreading out of
+    // storms (the anvils' and cyclones' outflow), with some fair-weather wisps.
+    vec3 q = unturn(sdir, frontBandCS(bi));
+    float wisps = smoothstep(0.5, 0.85, fbm(q * 3.2 + vec3(31.0, 7.0, 13.0), 2, 0.0) * 0.5 + 0.5);
+    float leading = smoothstep(0.42, 0.6, front) * (1.0 - smoothstep(0.72, 0.9, front));
+    float cirrus = clamp(wisps * 0.55 + leading * 0.75 + outflow * 0.6 + convective * 0.5, 0.0, 1.0);
+
+    // Fog. Radiation fog: humid, calm, clear nights; densest around sunrise, burnt off by mid-morning. Sea fog:
+    // mild, moist air over cool water. Patchy, and never where it precipitates.
+    vec3 sun = frame.sunDir.xyz;
+    float tau = atan(dot(eastOf(dir), sun), dot(dir, sun));   // solar hour angle: 0 noon, +pi/2 sunrise
+    float x = tau <= 0.0 ? -tau : TAU - tau;                     // since noon: pi/2 sunset .. pi midnight .. 3pi/2 sunrise
+    float night = smoothstep(1.9, 4.6, x) * (1.0 - smoothstep(4.85, 5.4, x));
+    float humid = smoothstep(0.25, 0.65, precip);
+    float calm = 1.0 - smoothstep(0.3, 0.65, wind);
+    float radiation = night * humid * calm * (1.0 - smoothstep(0.55, 0.85, cov)) * mix(0.55, 1.0, land);
+    float seaFog = (1.0 - land) * smoothstep(-2.0, 4.0, tSurf) * smoothstep(17.0, 9.0, tSurf) * humid * calm *
+                   smoothstep(0.4, 0.7, front);
+    float patches = smoothstep(0.3, 0.65, fbm(q * 11.0 + vec3(5.0, 3.0, 1.0), 2, 0.0) * 0.5 + 0.5);
+    float fog = clamp((radiation + seaFog * 0.8) * patches * 1.6, 0.0, 1.0) * (1.0 - smoothstep(0.02, 0.15, rate));
+
+    // Lightning: towering convection with heavy rain in warm air.
+    float lightning = smoothstep(0.82, 0.97, type) * smoothstep(0.35, 0.8, rate) * smoothstep(4.0, 14.0, tSurf);
+    w2 = vec4(cirrus, fog, wind, lightning);
 }
 
 void main() {
     if (pc.mode == 1) {
-        if (gl_LocalInvocationIndex != 0u) return;
-        // The cube as the clouds see it (what was last written), at the camera.
-        vec4 w = textureLod(weatherCube, frame.cameraPos.xyz, 0.0);
-        ProbeBuf(pc.probe).v = w.rbag;  // Weather::local's order: coverage, precipitation, snow, type
+        // The cubes as the clouds see them (what was last written). Each invocation reads one storm cell of an
+        // 8 x 8 grid around the camera; the first also reads the camera's own column.
+        uint i = gl_LocalInvocationIndex;
+        vec3 cam = frame.cameraPos.xyz;
+        vec3 up = normalize(cam);
+        vec3 e1 = normalize(cross(up, abs(up.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+        vec3 e2 = cross(up, e1);
+        vec2 g = vec2(float(i & 7u), float(i >> 3u)) - 3.5;
+        vec3 d = normalize(up * groundRadius() + (e1 * g.x + e2 * g.y) * STORM_CELL);
+        vec4 w = textureLod(weatherCube, d, 0.0);
+        float potential = textureLod(weatherCube2, d, 0.0).a;
+        ProbeBuf(pc.probe).storm[i] = vec4(d, potential > 0.01 ? potential * precipColumn(d, w) : 0.0);
+        if (i == 0u) {
+            vec4 wc = textureLod(weatherCube, cam, 0.0);
+            vec4 w2 = textureLod(weatherCube2, cam, 0.0);
+            vec4 cells = cloudCells(cam, 2.0);
+            float overhead = coverageDensity(cells.r, effectiveCoverage(wc), 1.0);
+            // Precipitation only reaches the camera under a cloud.
+            ProbeBuf(pc.probe).local = vec4(wc.r, wc.b * precipColumn(cam, wc), wc.a, wc.g);
+            ProbeBuf(pc.probe).local2 = vec4(w2.g, w2.b, overhead, w2.r);
+        }
         return;
     }
     ivec3 id = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, pc.face);
     ivec2 size = imageSize(outWeather).xy;
     if (any(greaterThanEqual(id.xy, size))) return;
     vec3 dir = normalize(cubeDir(id.z, (vec2(id.xy) + 0.5) / vec2(size)));
-    imageStore(outWeather, id, weatherAt(dir));
+    vec4 w1, w2;
+    weatherAt(dir, w1, w2);
+    imageStore(outWeather, id, w1);
+    imageStore(outWeather2, id, w2);
 }
